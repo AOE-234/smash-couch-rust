@@ -16,7 +16,7 @@
 
 ## Software results
 
-On December 16, 2026, all **695 tests passed** at [this source revision](https://github.com/AOE-234/smash-couch-rust/tree/0bda72c3ce8aea34ed070c8646ef4bbbfc08ec00). The full workspace ran one job and one test thread at a time. No tests were ignored. Formatting and Clippy checks also passed. Newer revisions can have a different test count.
+On December 16, 2026, all **706 tests passed** at [this source revision](https://github.com/AOE-234/smash-couch-rust/tree/43bcef19c8aae5a25e74a49a1290af8828a823ff). The full workspace ran one job and one test thread at a time. No tests were ignored. Formatting and Clippy checks also passed. Newer revisions can have a different test count.
 
 - The [player sample](../crates/couch-player/src/check.rs) has four deliberate failure cases. They change a sound sample, skip a controller write, miss the second pass or run an endless loop. Each case stops without reporting success.
 - The [picture sample](../crates/ryubing-horizon/src/display_sample.rs) sends two 4 by 2 pictures through the same slot. The guest changes one pixel and waits two display ticks for the second picture. The checks reject a wrong pixel or missing picture. [Separate tests](../crates/ryubing-horizon/tests/display.rs) verify the time recorded for each frame and reject a format the player doesn’t know.
@@ -25,6 +25,7 @@ On December 16, 2026, all **695 tests passed** at [this source revision](https:/
 - A separate [sample program](../crates/ryubing-horizon/tests/package.rs) opens its own data, reads across a storage boundary and exits. Corrupting the program or its data has distinct checks. The [thread example](../crates/ryubing-horizon/tests/process.rs) starts a second thread, then recovers the value it put on the stack.
 - The [sound settings](../crates/ryubing-audio-config/) matched the original Ryubing calculations for 468 work buffer sizes. The [file reader](../crates/ryubing-loader/src/archive/) was also compared with a small file system made using LibHac 0.19.0. These comparisons cover the selected layouts.
 - The [graphics checks](../crates/ryubing-horizon/src/gpu.rs) change the picture and two sets of drawing values while keeping the same addresses and program. They also check that a failed draw leaves the original picture alone.
+- The [compressed image checks](../crates/ryubing-texture/src/bc/tests.rs) cover transparency, clipped blocks, signed colors and damaged input. An additional comparison used Ryubing 59.0.0 to decode 77 generated images across seven formats. All 1,249,794 visible image bytes matched. The [draw checks](../crates/ryubing-draw/src/bindings.rs) also change one block or the color settings at the same address. These checks run in memory. They do not establish what Metal displays.
 
 ## Checklist for a hands-on trial
 

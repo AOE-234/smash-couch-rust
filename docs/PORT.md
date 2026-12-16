@@ -25,6 +25,12 @@ This is a direct Rust port of the Smash Couch app, Ryubing emulator and Apple Me
 | Drawing | [Shaders](../crates/ryubing-shader-msl/src/), [triangle draws](../crates/ryubing-draw/src/), [blend and viewport state](../crates/ryubing-color/), [sampled textures](../crates/ryubing-sampled/) | Straight-line shader programs, selected float operations, stage constants, one 2D texture and one color target. No general game renderer. |
 | Display | [Window requests](../crates/ryubing-display/src/), [frame queue](../crates/ryubing-surface/src/), [layout conversion](../crates/ryubing-texture/), [Metal backend](../crates/ryubing-metal/src/) and [resource rules](../crates/ryubing-metal-state/) | One layer. Native shader compilation, device behavior, displayed frames and gameplay remain unverified. |
 
+## Which pictures the player can read
+
+The [texture reader](../crates/ryubing-sampled/src/lib.rs) handles ordinary RGBA and BGRA images and [BC1 through BC5](../crates/ryubing-texture/src/bc.rs) compressed images. It accepts linear rows and tiled blocks, including partial blocks at the edges, signed single and dual channels, and sRGB color when both descriptors request it. It supports a single 2D image at one resolution. It still lacks arrays, multiple resolutions and other compression schemes.
+
+Each draw checks the memory range, the drawing destination, the settings and the full image bytes. A matching image can reuse the decoded pixels and the last completed upload. The [reader](../crates/ryubing-draw/src/bindings.rs) keeps at most one match, with an 8 MiB total limit on saved source and pixel buffers. A single encoded or decoded image over 32 MiB is rejected before the image is read.
+
 ## How the player schedules pictures
 
 The [game clock](../crates/ryubing-metal/src/pacing/clock.rs) advances at 60 ticks per second independently of the host display. The [timing code](../crates/ryubing-metal/src/pacing/) ports the default Ryubing 59.0.0 display rules. Three consistent presentation reports on a fixed screen near 60 or 120 Hz can shift the next tick by up to a tenth of a millisecond. Missing, stale or unreliable feedback leaves the timer running on its own.
