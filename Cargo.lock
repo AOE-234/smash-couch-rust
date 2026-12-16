@@ -665,6 +665,10 @@ name = "ryubing-audio-out"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-audio-packet"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-clock"
 version = "0.1.0"
 
