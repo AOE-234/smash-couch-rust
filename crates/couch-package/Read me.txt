@@ -12,7 +12,7 @@ Try a controller
 
 Check the player
 
-Choose Home, then Check player. A short sample uses eight pretend controllers and checks sound in memory. It’s silent. You don’t need to connect anything.
+Choose Home, then Check player. A short sample checks eight pretend controllers, a sound and two tiny pictures. It runs silently in the background. Wait for the message that tells you how it went. You don’t need to connect anything.
 
 Optional setup
 

@@ -77,7 +77,7 @@ pub fn draw(d: &Desktop, m: &App) {
         v.label(
             [39., 340., 764., 52.],
             if m.page == Page::Home {
-                "The sample is silent. Your files stay where they are."
+                "The sample works in the background. You won’t see or hear it."
             } else {
                 "Leave your drives connected until this step finishes."
             },

@@ -16,6 +16,23 @@ pub use input::{InputChannel, PlayerInput, capture_ticks};
 pub use lease::recover;
 pub use player::PlayerBridge;
 
+/// Exit values reserved for the self-contained player sample. A signal,
+/// unexpected error or launch failure cannot stand in for a completed step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SampleFailure {
+    ControlsAndSound = 70,
+    Pictures = 71,
+}
+
+impl SampleFailure {
+    pub fn from_status(status: Option<i32>) -> Option<Self> {
+        [Self::ControlsAndSound, Self::Pictures]
+            .into_iter()
+            .find(|step| Some(*step as i32) == status)
+    }
+}
+
 use std::{
     fmt, io,
     path::PathBuf,

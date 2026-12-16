@@ -11,7 +11,7 @@ You can try the first two options without a game, keys or system software.
 | Choose | What happens |
 | --- | --- |
 | **Try controllers** | Connect a controller and press a button on the front to join. Each person gets a card. Choose **Test** to try buttons and sticks. |
-| **Check player** | A short, silent sample checks whether the player can read eight simulated controllers and process sound. You won’t hear anything. |
+| **Check player** | The app checks eight pretend controllers, a sound and two tiny pictures in the background. Wait for the result. You won’t see or hear the sample. |
 | **Optional setup** | Choose your own game, keys and system software. The app remembers the files on this Mac. |
 
 **Need help connecting?** Open **Try controllers → Pairing help** and choose your controller. You can also [look it up here](docs/CONTROLLERS.md).

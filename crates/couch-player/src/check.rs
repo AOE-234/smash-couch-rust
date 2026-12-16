@@ -1,4 +1,4 @@
-//! A fixed, self-contained check of the actual player. The guest is our
+//! A fixed, self-contained check of the actual player. The first guest is our
 //! original ARM64 program. It lives in the player and takes no arguments,
 //! files or hardware. No game loader keys, saves or host devices are opened.
 use super::{PlayerInput, Result, controls};
@@ -199,8 +199,12 @@ fn run_program(executable: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run() -> Result<()> {
-    run_program(&executable()?)
+pub(super) fn run() -> std::result::Result<(), couch_session::SampleFailure> {
+    use couch_session::SampleFailure;
+    executable()
+        .and_then(|bytes| run_program(&bytes))
+        .map_err(|_| SampleFailure::ControlsAndSound)?;
+    ryubing_horizon::display_sample::check().map_err(|_| SampleFailure::Pictures)
 }
 
 #[cfg(test)]

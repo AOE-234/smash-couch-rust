@@ -319,7 +319,10 @@ impl App {
         }) {
             Ok(Completed::Sample) => {
                 if !self.closing {
-                    d.message("The sample passed","The player read eight pretend controllers, checked a short sound in memory and closed normally.\n\nThis check is silent. It doesn’t test your speakers, controllers, graphics or a full game. Choose Try controllers to check your own buttons.");
+                    d.message(
+                        "The player passed both checks",
+                        "It read eight pretend controllers, checked a short sound and compared two tiny pictures. Everything happened inside the app.\n\nTo try your own buttons, choose Try controllers. This sample can’t tell you how a game will look or sound on your Mac."
+                    );
                 }
             }
             Ok(Completed::Imported(status)) => {

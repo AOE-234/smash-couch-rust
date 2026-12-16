@@ -3,6 +3,7 @@
 //! stop with an explicit reason instead of returning fabricated game state.
 #![forbid(unsafe_code)]
 mod arbitration;
+pub mod display_sample;
 pub mod gpu;
 pub mod handles;
 pub mod memory;

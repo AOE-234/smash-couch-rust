@@ -133,11 +133,13 @@ impl Player {
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let result = if args.as_slice() == [std::ffi::OsStr::new("--check-player")] {
-        check::run()
-    } else {
-        Launch::parse(&args).map_err(Into::into).and_then(mac::run)
-    };
+    if args.as_slice() == [std::ffi::OsStr::new("--check-player")] {
+        return match check::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(step) => ExitCode::from(step as u8),
+        };
+    }
+    let result = Launch::parse(&args).map_err(Into::into).and_then(mac::run);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
