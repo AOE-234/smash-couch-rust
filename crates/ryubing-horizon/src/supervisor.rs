@@ -452,7 +452,7 @@ impl Process {
                 if x[0] as i64 > 0 {
                     self.threads[i].life = Life::Sleep(self.counter.saturating_add(ticks(x[0])))
                 }
-                return Ok(());
+                0
             }
             0xc => match thread_index(self, i, x[1] as u32) {
                 Some(t) => {
@@ -681,6 +681,10 @@ impl Process {
             _ => return Err(Error::Syscall(svc)),
         };
         let cpu = &mut self.threads[i].cpu;
+        // SyscallGenerator.GenerateMethod64 clears every unused return
+        // register through X7. In particular a void SleepThread call must
+        // not leave its duration in X0. Arguments have all been consumed.
+        cpu.x[..8].fill(0);
         cpu.x[0] = status;
         if matches!(
             svc,
@@ -779,5 +783,29 @@ mod tests {
             p.stack_pages(STACK_REGION, HEAP, PAGE, false),
             INVALID_MEMORY
         );
+    }
+}
+
+#[cfg(test)]
+mod return_registers {
+    use super::*;
+    #[test]
+    fn the_guest_receives_only_declared_outputs_through_x7() {
+        for (svc, arguments, expected) in [
+            (0xb, [7000, 1, 2], [0, 0, 0]),
+            (0x10, [8, 9, 10], [0, 0, 0]),
+            (0xe, [9, 10, CURRENT_THREAD as u64], [0, 0, 1]),
+            (0x25, [9, 0, 11], [INVALID_HANDLE, 0, 0]),
+            (0x27, [STACK_TOP - 8, 8, 12], [0, 0, 0]),
+        ] {
+            let mut p = crate::scheduling::load(&[0xd40000e1]);
+            p.threads[0].cpu.x = [0xfedcba98; 31];
+            p.threads[0].cpu.x[..3].copy_from_slice(&arguments);
+            p.supervise(0, svc).unwrap();
+            let output = p.threads[0].cpu.x;
+            assert_eq!(output[..3], expected, "svc {svc:x}");
+            assert_eq!(output[3..8], [0; 5]);
+            assert_eq!(output[8..], [0xfedcba98; 23]);
+        }
     }
 }
