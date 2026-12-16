@@ -6,7 +6,7 @@ use std::ops::Range;
 #[derive(Debug, Default)]
 pub struct Assets {
     pub control: Option<Control>,
-    pub romfs: Option<Box<[u8]>>,
+    pub romfs: Option<crate::ProgramData>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Control {
@@ -80,7 +80,7 @@ impl Assets {
                     }
                     let mut data = reserve(size)?;
                     data.copy_from_slice(src);
-                    result.romfs = Some(data.into_boxed_slice());
+                    result.romfs = Some(data.into_boxed_slice().into());
                 }
                 _ => return Err(FORMAT),
             }
@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(c.program_id, 0x12344000);
         assert!(c.switch_locked);
         assert_eq!(&c.display_version[..4], b"2.1\0");
-        assert_eq!(&*image.assets.romfs.unwrap(), b"hello");
+        assert_eq!(image.assets.romfs.unwrap().read_at(0, 5).unwrap(), b"hello");
         assert_eq!(image.modules[0].1.text.data.len(), 0x80);
     }
     #[test]

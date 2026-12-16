@@ -10,3 +10,5 @@ description = "Bounded Switch container and executable loading for the Ryubing R
 thiserror = "2"
 sha2 = "0.10"
 lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
+aes = { version = "0.9", features = ["zeroize"] }
+zeroize = "1"

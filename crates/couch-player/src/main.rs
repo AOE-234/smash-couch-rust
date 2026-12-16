@@ -43,7 +43,8 @@ impl Player {
         let (bridge, image) = match launch {
             Launch::Managed { data } => {
                 let bridge = PlayerBridge::connect(&data)?;
-                (Some(bridge), launch::inherited_image()?)
+                let image = launch::inherited_image(&bridge)?;
+                (Some(bridge), image)
             }
             Launch::Standalone(file) => (None, launch::read_image(&file)?),
         };

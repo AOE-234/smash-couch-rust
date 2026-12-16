@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-shader-msl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Translate a restricted Maxwell instruction stream to Metal Shading Language."
+
+[dependencies]
+ryubing-shader-isa = { path = "../ryubing-shader-isa" }

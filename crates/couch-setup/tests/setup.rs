@@ -294,3 +294,25 @@ fn unpinned_builds_always_decline_the_player() {
         );
     }
 }
+
+#[test]
+fn checking_a_game_reads_only_the_saved_copy_and_rejects_a_replaced_link() {
+    let f = Fixture::new();
+    let p = Profile::open(&f.profile).unwrap();
+    p.prepare().unwrap();
+    let files = f.files();
+    p.import(&files).unwrap();
+    let selected = files.keys.unwrap();
+    fs::write(&selected, keys_text("8")).unwrap();
+    assert!(
+        p.with_game_keys(|b| b == keys_text("0").as_bytes())
+            .unwrap()
+    );
+    let path = p.data().join("system/prod.keys");
+    fs::remove_file(&path).unwrap();
+    symlink(&selected, &path).unwrap();
+    assert!(matches!(
+        p.with_game_keys(|_| panic!("followed the link")),
+        Err(SetupError::Keys)
+    ));
+}

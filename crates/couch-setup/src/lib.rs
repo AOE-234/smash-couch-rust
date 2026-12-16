@@ -195,13 +195,25 @@ impl Profile {
         check_game(path)
     }
 
-    fn saved_keys(&self) -> Result<()> {
+    /// Read the existing private copy for this operation and wipe the buffer
+    /// immediately afterwards, including on validation errors.
+    pub fn with_game_keys<T>(&self, access: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        let _guard = self.access()?;
+        self.require_clean()?;
+        let file = self.keys_file()?;
+        with_checked_keys(&file, access)
+    }
+
+    fn keys_file(&self) -> Result<File> {
         let file = self
             .dir
             .descendants(KEY_PARENT, false)
             .and_then(|dir| dir.file(KEY_FILE))
             .map_err(|_| SetupError::Keys)?;
-        checks::key_bytes(&file).map(drop)
+        Ok(file)
+    }
+    fn saved_keys(&self) -> Result<()> {
+        with_checked_keys(&self.keys_file()?, |_| ())
     }
 
     fn saved_firmware(&self) -> Result<()> {
@@ -329,4 +341,11 @@ fn check_tree(dir: &Dir, depth: usize, remaining: &mut usize) -> io::Result<()> 
             _ => Err(invalid()),
         }
     })
+}
+
+/// Use only a descriptor already opened in the active profile. The player
+/// never takes a key path or its contents from the command line.
+pub fn with_checked_keys<T>(file: &File, access: impl FnOnce(&[u8]) -> T) -> Result<T> {
+    let bytes = checks::key_bytes(file)?;
+    Ok(access(&bytes))
 }

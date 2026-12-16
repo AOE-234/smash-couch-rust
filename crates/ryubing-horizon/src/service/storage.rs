@@ -9,7 +9,7 @@ const MAX_READ: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Storage {
-    pub image: Option<Box<[u8]>>,
+    pub image: Option<ryubing_loader::ProgramData>,
     initialized: bool,
 }
 
@@ -43,11 +43,11 @@ impl Services {
                 Ok(Answer::child(Service::ProgramData))
             }
             (Service::ProgramData, 0 | 4) => {
-                let Some(image) = self.storage.image.as_deref() else {
+                let Some(image) = self.storage.image.as_mut() else {
                     return Ok(error(NOT_FOUND));
                 };
                 if call.cmd == 4 {
-                    return Ok(Answer::value((image.len() as u64).to_le_bytes()));
+                    return Ok(Answer::value(image.len().to_le_bytes()));
                 }
                 let args = call.fixed::<16>()?;
                 let start = u64::from_le_bytes(args[..8].try_into().map_err(|_| Error::Ipc)?);
@@ -56,15 +56,13 @@ impl Services {
                     return Ok(error(BAD_INPUT));
                 };
                 let n = count.min(capacity);
-                if n > MAX_READ as u64
-                    || start
-                        .checked_add(n)
-                        .is_none_or(|end| end > image.len() as u64)
-                {
+                if n > MAX_READ as u64 || start.checked_add(n).is_none_or(|end| end > image.len()) {
                     return Ok(error(BAD_INPUT));
                 }
-                let offset = start as usize;
-                call.put(0, &image[offset..offset + n as usize])?;
+                let Ok(slice) = image.read_at(start, n as usize) else {
+                    return Ok(error((4011 << 9) | 2));
+                };
+                call.put(0, &slice)?;
                 Ok(Answer::default())
             }
             _ => Err(Error::Service("read-only program data", call.cmd)),
@@ -81,7 +79,7 @@ mod tests {
     #[test]
     fn open_read_and_bounds_use_guest_descriptors() {
         let mut s = Services::new();
-        s.storage.image = Some(b"sample!".to_vec().into_boxed_slice());
+        s.storage.image = Some(b"sample!".to_vec().into_boxed_slice().into());
         let mut tab = Handles::new(8).unwrap();
         let root = tab.insert(Object::Channel(Service::FileSystem)).unwrap();
         let mut mem = AddressSpace::new();

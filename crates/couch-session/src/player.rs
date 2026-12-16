@@ -90,6 +90,7 @@ impl Drop for Worker {
 }
 
 pub struct PlayerBridge {
+    profile: Dir,
     player_count: usize,
     input: Arc<Mutex<Receiver>>,
     quit: Arc<AtomicBool>,
@@ -99,6 +100,15 @@ pub struct PlayerBridge {
 }
 
 impl PlayerBridge {
+    /// Open only the system folder in the authenticated profile, even if an
+    /// ancestor directory has been renamed since the player connected.
+    pub fn game_keys(&self) -> std::io::Result<std::fs::File> {
+        self.profile
+            .sub("system")?
+            .owned()?
+            .reader("prod.keys", false)
+    }
+
     /// Accept only the exact profile assigned by this parent. Admit one
     /// socket and one heartbeat file, neither of which may already exist.
     pub fn connect(data: &Path) -> Result<Self> {
@@ -124,7 +134,8 @@ impl PlayerBridge {
                 _ => return Err(wrong_session()),
             }
         };
-        if !root.sub("Data")?.same_as(&folder)?
+        let profile = root.sub("Data")?.owned()?;
+        if !profile.same_as(&folder)?
             || variable("SMASH_COUCH_REQUIRE_NATIVE_METAL")? != "1"
             || env::var_os("SMASH_COUCH_PRIVATE_DATA").as_deref() != Some(data.as_os_str())
         {
@@ -223,6 +234,7 @@ impl PlayerBridge {
             }
         })?;
         Ok(Self {
+            profile,
             player_count: count,
             input,
             quit,

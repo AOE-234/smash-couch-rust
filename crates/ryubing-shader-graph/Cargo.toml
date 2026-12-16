@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-shader-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Maxwell shader headers and bounded control flow discovery."
+
+[dependencies]
+ryubing-shader-isa = { path = "../ryubing-shader-isa" }

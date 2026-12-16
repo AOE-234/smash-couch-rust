@@ -1,6 +1,8 @@
 //! Read-only file loading. No paths from a guest are opened on the host.
 #![forbid(unsafe_code)]
 
+mod archive;
+pub use archive::{ArchiveSet, ProgramData};
 mod assets;
 pub use assets::{Assets, Control};
 mod executable;
@@ -16,19 +18,31 @@ use std::io;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("The selected file could not be read. Check that the drive is connected.")]
-    File(#[from] io::Error),
+    File(#[source] io::Error),
     #[error("The file is incomplete or has an invalid {0}.")]
     Invalid(&'static str),
     #[error("The {0} is too large for this preview.")]
     Limit(&'static str),
     #[error("The {0} does not match its stored checksum.")]
     Integrity(&'static str),
-    #[error(
-        "This Rust preview can read the package directory, but it cannot load the game archives inside yet."
-    )]
+    #[error("The game needs keys from your own Switch. Please check the file you selected.")]
+    KeyFile,
+    #[error("This game needs a matching ticket or a different key from your own Switch.")]
+    Access,
+    #[error("This preview needs a single base game without updates or add-ons.")]
     GameArchives,
+    #[error("This preview cannot open that kind of game archive yet.")]
+    UnsupportedArchive,
     #[error("This file type is not supported by this build.")]
     Unsupported,
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        // Preserve the integrity failure across the verified Read adapter.
+        // Report a disconnected drive only for an underlying I/O failure.
+        error.downcast::<Error>().unwrap_or_else(Error::File)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

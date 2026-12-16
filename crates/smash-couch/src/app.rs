@@ -41,6 +41,7 @@ pub const FIND: isize = 40;
 type Work = Result<Completed, String>;
 enum Completed {
     Imported(SetupStatus),
+    CheckedGame,
     Inspected(LaunchOptions),
     Started(Session),
 }
@@ -292,6 +293,12 @@ impl App {
                 self.selected = Selections::default();
                 self.goto(Page::Lobby);
                 self.tell("Setup saved on this Mac. The Rust player is still in development.");
+            }
+            Ok(Completed::CheckedGame) => {
+                if !self.closing {
+                    d.message("Your game file opened",
+                        "Smash Couch could read the game’s startup information. This preview can’t play the full game yet. You can try the controllers here. Your files and saves haven’t changed.");
+                }
             }
             Ok(Completed::Inspected(options)) => {
                 if !self.closing && self.lobby.can_launch() && d.confirm_open() {
@@ -601,18 +608,27 @@ fn inspect_player(profile: &Profile) -> Work {
         .and_then(|p| p.parent()?.parent().map(|d| d.join("Resources")))
         .ok_or_else(|| "Open Smash Couch from the app in Applications.".to_string())?;
     let gate = profile.launch_gate(&resources).map_err(|e| e.to_string())?;
-    // Stop before creating a session, doing a save backup or launching a
-    // player if the package uses the still-unported retail content loader.
+    // Inspect the same read-only descriptor that the child inherits.
     let mut file = gate
         .game_file
         .try_clone()
         .map_err(|_| "Reconnect the drive with your game and try again.")?;
     let partition = ryubing_loader::Partition::open(&mut file).map_err(|e| e.to_string())?;
-    if partition
-        .entries()
-        .any(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
-    {
-        return Err("Your setup is saved. The Rust preview cannot play this game yet. Use the original Mac preview to play.".into());
+    if partition.has_archives() {
+        // Check only startup data. Do not open a game session, prepare save
+        // backups or run commercial code until the rest of the player is ready.
+        profile
+            .with_game_keys(|keys| {
+                ryubing_loader::ArchiveSet::open(&mut file, &partition, keys)?.inspect(&mut file)
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| {
+                format!(
+                    "{}\n\nYour setup is saved. You can still try your controllers.",
+                    e
+                )
+            })?;
+        return Ok(Completed::CheckedGame);
     }
     if partition.get("main.npdm").is_none() || partition.get("main").is_none() {
         return Err(

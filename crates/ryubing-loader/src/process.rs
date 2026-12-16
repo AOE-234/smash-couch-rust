@@ -125,14 +125,11 @@ impl ProcessImage {
             modules: vec![(name, image)],
         })
     }
-    /// Read a package without loading a multi-gigabyte game into memory.
-    /// Retail content archives need the NCA loader and are rejected here.
+    /// Read a plain ExeFS package. The game entry point also handles
+    /// archives and prevents recursive package interpretation.
     pub fn package(stream: &mut (impl Read + Seek)) -> Result<Self> {
         let dir = Partition::open(stream)?;
-        if dir
-            .entries()
-            .any(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
-        {
+        if dir.has_archives() {
             return Err(Error::GameArchives);
         }
         let meta = dir.get("main.npdm").ok_or(Error::Unsupported)?;

@@ -39,14 +39,19 @@ const MAX_MODULE: u64 = 256 * 1024 * 1024;
 
 /// stdin is a duplicate of the read-only descriptor selected by the parent.
 /// Seek back to the beginning after preflight inspected the package directory.
-pub fn inherited_image() -> Result<ProcessImage, Error> {
+pub fn inherited_image(bridge: &couch_session::PlayerBridge) -> Result<ProcessImage, Error> {
     use std::io::Seek;
     let mut stream = File::from(rustix::io::dup(std::io::stdin()).map_err(std::io::Error::from)?);
     if !stream.metadata()?.is_file() {
         return Err(Error::Unsupported);
     }
     stream.rewind()?;
-    ProcessImage::package(&mut stream)
+    if !ryubing_loader::Partition::open(&mut stream)?.has_archives() {
+        return ProcessImage::package(&mut stream);
+    }
+    let file = bridge.game_keys().map_err(|_| Error::KeyFile)?;
+    couch_setup::with_checked_keys(&file, |bytes| ProcessImage::game(stream, bytes))
+        .map_err(|_| Error::KeyFile)?
 }
 
 pub fn read_image(file: &Path) -> Result<ProcessImage, Error> {
@@ -72,7 +77,7 @@ pub fn read_image(file: &Path) -> Result<ProcessImage, Error> {
             )
         })
     {
-        return ProcessImage::package(&mut f);
+        return ProcessImage::game(f, &[]);
     }
     let len = metadata.len();
     if len > MAX_MODULE {

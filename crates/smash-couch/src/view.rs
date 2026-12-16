@@ -474,7 +474,7 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
         d.button(
             v,
             [624., 504., 208., 40.],
-            "Check player",
+            "Check game",
             START,
             true,
             s.can_launch,

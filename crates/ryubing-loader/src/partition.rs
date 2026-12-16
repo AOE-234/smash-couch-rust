@@ -28,6 +28,9 @@ impl FileEntry {
     pub fn offset(&self) -> u64 {
         self.offset
     }
+    pub(crate) fn hashed_bytes(&self) -> u64 {
+        self.hash.map_or(0, |(_, n, _)| n)
+    }
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -144,6 +147,12 @@ impl Partition {
     }
     pub fn get(&self, name: &str) -> Option<&FileEntry> {
         self.files.get(name)
+    }
+    pub fn has_archives(&self) -> bool {
+        self.entries().any(|(name, _)| {
+            name.rsplit_once('.')
+                .is_some_and(|(_, e)| e.eq_ignore_ascii_case("nca"))
+        })
     }
     pub fn entries(&self) -> impl Iterator<Item = (&str, &FileEntry)> {
         self.files.iter().map(|(k, v)| (k.as_str(), v))

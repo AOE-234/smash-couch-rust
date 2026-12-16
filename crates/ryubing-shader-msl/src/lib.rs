@@ -1,0 +1,963 @@
+#![forbid(unsafe_code)]
+
+//! CPU-only translation of a restricted Maxwell graphics instruction stream.
+//!
+//! Input consists of decoded instructions in execution order, without schedule
+//! words. Addresses are aligned byte addresses and may contain gaps.
+//!
+//! The ABI used by this translator assumes R255 is RZ and P7 is PT.
+//!
+//! Vertex input:
+//! - ALD 0x080..=0x08c -> float4 position [[attribute(0)]]
+//! - ALD 0x090..=0x09c -> float4 color    [[attribute(1)]]
+//!
+//! Vertex output:
+//! - AST 0x070..=0x07c -> float4 position [[position]]
+//! - AST 0x080..=0x08c -> float4 color    [[user(locn0)]]
+//!
+//! Fragment input:
+//! - IPA 0x080..=0x08c -> float4 color [[user(locn0)]]
+//! - Center sampling with no perspective correction.
+//!
+//! Fragment output:
+//! - R0, R1, R2, R3 -> float4 color0 [[color(0)]]
+//!
+//! All offsets are byte offsets. Each lane occupies four bytes.
+//! Position values are already in the target clip-space convention.
+//!
+//! A vertex stage must write its entire position. Color is optional, but
+//! writing any color component requires writing all four. A fragment stage
+//! using IPA requires a vertex stage supplying color.
+//!
+//! Translation performs no GPU work and has no external resource bindings.
+
+use ryubing_shader_isa::{Decoded, decode};
+use std::fmt;
+
+/// Maximum instruction count, including the terminal EXIT.
+pub const MAX_INSTRUCTIONS: usize = 1024;
+
+/// Maximum length of a successfully translated MSL source in bytes.
+pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+
+/// A translation failure. The index is zero-based in the slice.
+///
+/// MissingExit uses the index immediately following the body.
+/// Output completeness errors refer to the terminal EXIT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub index: usize,
+    pub kind: ErrorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    InstructionLimit,
+    SourceLimit,
+    UnalignedAddress,
+    DecodeMismatch,
+    Predicated,
+    MissingExit,
+    EarlyExit,
+    UnsupportedEncoding,
+    WrongStage,
+    InvalidAttribute,
+    InvalidRegisterRange,
+    UninitializedRegister(usize),
+    IncompletePosition,
+    IncompleteColor,
+    IncompleteRenderTarget,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} at instruction {}", self.kind, self.index)
+    }
+}
+
+impl std::error::Error for Error {}
+
+use ErrorKind::*;
+
+const RZ: usize = 255;
+const PT: u64 = 7 << 16;
+const PREDICATE: u64 = 0xf << 16;
+
+const RD: u64 = 0xff;
+const RA: u64 = 0xff << 8;
+const RB: u64 = 0xff << 20;
+const RC: u64 = 0xff << 39;
+
+const IMM20: u64 = (0x7ffff << 20) | (1 << 56);
+const IMM32: u64 = 0xffff_ffff << 20;
+
+const ATTRIBUTE_FIELDS: u64 = RD | (0x7ff << 20) | (3 << 47);
+const IPA_FIELDS: u64 = RD | (0x3ff << 28);
+
+const EXIT: u64 = 0xe300_0000_0007_000f;
+const NOP: u64 = 0x50b0_0000_0007_0f00;
+
+const LANES: [char; 4] = ['x', 'y', 'z', 'w'];
+
+const POSITION_OUTPUT: usize = 0x70;
+const POSITION_INPUT: usize = 0x80;
+const COLOR_INPUT: usize = 0x90;
+const COLOR_VARYING: usize = 0x80;
+
+/// A value is always a bounded leaf expression.
+///
+/// Arithmetic produces fresh, immutable temporaries. MOV copies a reference
+/// to the current value, and AST snapshots it. Subsequent register writes
+/// therefore cannot change an earlier store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Bits(u32),
+    Position(char),
+    Color(char),
+    Temp(usize),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Bits(bits) => write!(f, "as_type<float>(0x{bits:08x}u)"),
+            Self::Position(lane) => write!(f, "in.position.{lane}"),
+            Self::Color(lane) => write!(f, "in.color.{lane}"),
+            Self::Temp(index) => write!(f, "t{index}"),
+        }
+    }
+}
+
+struct Translator {
+    registers: [Option<Value>; RZ],
+    position: [Option<Value>; 4],
+    color: [Option<Value>; 4],
+    reads_position: bool,
+    reads_color: bool,
+    body: String,
+}
+
+impl Translator {
+    fn new() -> Self {
+        Self {
+            registers: [None; RZ],
+            position: [None; 4],
+            color: [None; 4],
+            reads_position: false,
+            reads_color: false,
+            body: String::new(),
+        }
+    }
+
+    fn read(&self, register: usize) -> Result<Value, ErrorKind> {
+        if register == RZ {
+            return Ok(Value::Bits(0));
+        }
+
+        self.registers
+            .get(register)
+            .copied()
+            .ok_or(InvalidRegisterRange)?
+            .ok_or(UninitializedRegister(register))
+    }
+
+    fn write(&mut self, register: usize, value: Value) -> Result<(), ErrorKind> {
+        // Discard destinations and ranges reaching RZ are outside this subset.
+        let slot = self
+            .registers
+            .get_mut(register)
+            .ok_or(InvalidRegisterRange)?;
+
+        *slot = Some(value);
+        Ok(())
+    }
+
+    fn attribute(&mut self, raw: u64, load: bool) -> Result<(), ErrorKind> {
+        let first_register = (raw & RD) as usize;
+        let offset = ((raw >> 20) & 0x7ff) as usize;
+        let count = (((raw >> 47) & 3) as usize) + 1;
+
+        if offset & 3 != 0 {
+            return Err(InvalidAttribute);
+        }
+
+        let base = offset & !0xf;
+        let first_lane = (offset & 0xf) / 4;
+
+        // Reject transfers crossing an attribute boundary.
+        let lane_end = first_lane.checked_add(count).ok_or(InvalidAttribute)?;
+        let lanes = LANES.get(first_lane..lane_end).ok_or(InvalidAttribute)?;
+
+        // AST may explicitly read RZ. ALD must only write real registers.
+        let register_limit = if load { RZ } else { RZ + 1 };
+        let register_end = first_register
+            .checked_add(count)
+            .ok_or(InvalidRegisterRange)?;
+
+        if register_end > register_limit {
+            return Err(InvalidRegisterRange);
+        }
+
+        for (index, &lane) in lanes.iter().enumerate() {
+            let register = first_register + index;
+            let component = first_lane + index;
+
+            match (load, base) {
+                (true, POSITION_INPUT) => {
+                    self.reads_position = true;
+                    self.write(register, Value::Position(lane))?;
+                }
+                (true, COLOR_INPUT) => {
+                    self.reads_color = true;
+                    self.write(register, Value::Color(lane))?;
+                }
+                (false, POSITION_OUTPUT) => {
+                    let value = self.read(register)?;
+                    self.position[component] = Some(value);
+                }
+                (false, COLOR_VARYING) => {
+                    let value = self.read(register)?;
+                    self.color[component] = Some(value);
+                }
+                _ => return Err(InvalidAttribute),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn instruction(&mut self, stage: Stage, index: usize, op: &Decoded) -> Result<(), ErrorKind> {
+        let raw = op.raw;
+
+        // Every bit outside the listed operand fields must match exactly.
+        // This rejects modifiers and reserved bits without silently ignoring
+        // fields that the backend does not implement.
+        let form = |fixed: u64, fields: u64| (raw & !fields) == (fixed | PT);
+
+        let d = (raw & RD) as usize;
+        let a = ((raw >> 8) & 0xff) as usize;
+        let b = ((raw >> 20) & 0xff) as usize;
+        let c = ((raw >> 39) & 0xff) as usize;
+
+        let imm32 = Value::Bits(((raw & IMM32) >> 20) as u32);
+
+        let expression = match op.emitter {
+            "Nop" if raw == NOP => return Ok(()),
+
+            "Ald" | "Ast" => {
+                if stage != Stage::Vertex {
+                    return Err(WrongStage);
+                }
+
+                let load = op.emitter == "Ald";
+                let opcode = if load {
+                    0xefd8_0000_0000_0000
+                } else {
+                    0xeff0_0000_0000_0000
+                };
+
+                // SrcA and the register at bit 39 must both be RZ.
+                // P, O, indirect addressing and all other extra bits are off.
+                if !form(opcode | RA | RC, ATTRIBUTE_FIELDS) {
+                    return Err(UnsupportedEncoding);
+                }
+
+                return self.attribute(raw, load);
+            }
+
+            "MovR" if form(0x5c98_0000_0000_0000 | (0xf << 39), RD | RB) => {
+                // InstMovR.SrcA is encoded at bit 20.
+                let value = self.read(b)?;
+                return self.write(d, value);
+            }
+
+            "MovI" if form(0x3898_0000_0000_0000 | (0xf << 39), RD | IMM20) => {
+                // InstEmit.MovI copies Imm20 directly, without converting
+                // it to a floating-point or sign-extended immediate.
+                let low = ((raw >> 20) & 0x7ffff) as u32;
+                let high = ((raw >> 37) & 0x80000) as u32;
+                return self.write(d, Value::Bits(low | high));
+            }
+
+            "Mov32i" if form(0x0100_0000_0000_0000 | (0xf << 12), RD | IMM32) => {
+                return self.write(d, imm32);
+            }
+
+            "FaddR" if form(0x5c58_0000_0000_0000, RD | RA | RB) => {
+                format!("{} + {}", self.read(a)?, self.read(b)?)
+            }
+
+            "FmulR" if form(0x5c68_0000_0000_0000, RD | RA | RB) => {
+                format!("{} * {}", self.read(a)?, self.read(b)?)
+            }
+
+            "FfmaR" if form(0x5980_0000_0000_0000, RD | RA | RB | RC) => {
+                format!(
+                    "fma({}, {}, {})",
+                    self.read(a)?,
+                    self.read(b)?,
+                    self.read(c)?,
+                )
+            }
+
+            "Fadd32i" if form(0x0800_0000_0000_0000, RD | RA | IMM32) => {
+                format!("{} + {imm32}", self.read(a)?)
+            }
+
+            "Fmul32i" if form(0x1e00_0000_0000_0000, RD | RA | IMM32) => {
+                format!("{} * {imm32}", self.read(a)?)
+            }
+
+            "Ffma32i" if form(0x0c00_0000_0000_0000, RD | RA | IMM32) => {
+                // The previous destination value is the addend.
+                format!("fma({}, {imm32}, {})", self.read(a)?, self.read(d)?)
+            }
+
+            "Ipa" => {
+                if stage != Stage::Fragment {
+                    return Err(WrongStage);
+                }
+
+                // Direct, center-sampled IPA with SrcPred = PT,
+                // SrcPredInv = false, SrcA = SrcC = RZ.
+                const IPA: u64 = 0xe000_0000_0000_0000 | RA | RC | (7 << 47);
+
+                let pass = form(IPA | RB, IPA_FIELDS);
+                let multiply = form(IPA | (1 << 54), IPA_FIELDS | RB);
+
+                if !pass && !multiply {
+                    return Err(UnsupportedEncoding);
+                }
+
+                let offset = ((raw >> 28) & 0x3ff) as usize;
+
+                if offset & 3 != 0 {
+                    return Err(InvalidAttribute);
+                }
+
+                let relative = offset.checked_sub(COLOR_VARYING).ok_or(InvalidAttribute)?;
+                let lane = *LANES.get(relative / 4).ok_or(InvalidAttribute)?;
+
+                self.reads_color = true;
+                let value = Value::Color(lane);
+
+                if pass {
+                    return self.write(d, value);
+                }
+
+                format!("{value} * {}", self.read(b)?)
+            }
+
+            _ => return Err(UnsupportedEncoding),
+        };
+
+        // Each arithmetic instruction produces at most one short statement.
+        // Values never contain recursively expanded expression strings.
+        let line = format!("    const float t{index} = {expression};\n");
+
+        if line.len() > MAX_SOURCE_BYTES.saturating_sub(self.body.len()) {
+            return Err(SourceLimit);
+        }
+
+        self.write(d, Value::Temp(index))?;
+        self.body.push_str(&line);
+        Ok(())
+    }
+
+    fn finish(self, stage: Stage) -> Result<String, ErrorKind> {
+        let mut source = String::from("#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+        match stage {
+            Stage::Vertex => {
+                let position = vector(&self.position, IncompletePosition)?;
+
+                let color = if self.color.iter().any(Option::is_some) {
+                    Some(vector(&self.color, IncompleteColor)?)
+                } else {
+                    None
+                };
+
+                let arguments = if self.reads_position || self.reads_color {
+                    source.push_str("struct VertexIn {\n");
+
+                    if self.reads_position {
+                        source.push_str("    float4 position [[attribute(0)]];\n");
+                    }
+
+                    if self.reads_color {
+                        source.push_str("    float4 color [[attribute(1)]];\n");
+                    }
+
+                    source.push_str("};\n\n");
+                    "VertexIn in [[stage_in]]"
+                } else {
+                    ""
+                };
+
+                source.push_str("struct VertexOut {\n    float4 position [[position]];\n");
+
+                if color.is_some() {
+                    source.push_str("    float4 color [[user(locn0)]];\n");
+                }
+
+                source.push_str("};\n\n");
+                source.push_str(&format!("vertex VertexOut vertexMain({arguments}) {{\n"));
+                source.push_str(&self.body);
+                source.push_str("    VertexOut out;\n");
+                source.push_str(&format!("    out.position = {position};\n"));
+
+                if let Some(color) = color {
+                    source.push_str(&format!("    out.color = {color};\n"));
+                }
+            }
+
+            Stage::Fragment => {
+                let rgba = vector(&self.registers[..4], IncompleteRenderTarget)?;
+
+                let arguments = if self.reads_color {
+                    source.push_str("struct FragmentIn {\n");
+                    source.push_str("    float4 color [[user(locn0), center_no_perspective]];\n");
+                    source.push_str("};\n\n");
+                    "FragmentIn in [[stage_in]]"
+                } else {
+                    ""
+                };
+
+                source.push_str("struct FragmentOut {\n    float4 color0 [[color(0)]];\n};\n\n");
+                source.push_str(&format!(
+                    "fragment FragmentOut fragmentMain({arguments}) {{\n"
+                ));
+                source.push_str(&self.body);
+                source.push_str("    FragmentOut out;\n");
+                source.push_str(&format!("    out.color0 = {rgba};\n"));
+            }
+        }
+
+        source.push_str("    return out;\n}\n");
+
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(SourceLimit);
+        }
+
+        Ok(source)
+    }
+}
+
+fn vector(values: &[Option<Value>], incomplete: ErrorKind) -> Result<String, ErrorKind> {
+    let [Some(x), Some(y), Some(z), Some(w)] = values else {
+        return Err(incomplete);
+    };
+
+    Ok(format!("float4({x}, {y}, {z}, {w})"))
+}
+
+/// Translates one straight-line graphics stage into self-contained MSL.
+///
+/// The result uses `vertexMain` or `fragmentMain`. Sources for one compatible
+/// vertex/fragment pair can also be concatenated into one translation unit.
+///
+/// All supplied decoder metadata is checked against a fresh ISA decode.
+/// Unsupported instructions, encodings and reads of undefined values fail
+/// translation. No fallback source is returned.
+///
+/// The caller is responsible for ensuring that a fragment stage using IPA
+/// is paired with a vertex stage writing the corresponding color varying.
+pub fn translate(stage: Stage, ops: &[Decoded]) -> Result<String, Error> {
+    if ops.len() > MAX_INSTRUCTIONS {
+        return Err(Error {
+            index: MAX_INSTRUCTIONS,
+            kind: InstructionLimit,
+        });
+    }
+
+    let mut translator = Translator::new();
+
+    for (index, op) in ops.iter().enumerate() {
+        let error = |kind| Error { index, kind };
+
+        if op.address & 7 != 0 {
+            return Err(error(UnalignedAddress));
+        }
+
+        // Check raw, address, name, emitter and props using the dependency.
+        if decode(op.address, op.raw) != Some(*op) {
+            return Err(error(DecodeMismatch));
+        }
+
+        if op.raw & PREDICATE != PT {
+            return Err(error(Predicated));
+        }
+
+        if op.emitter == "Exit" {
+            if index + 1 != ops.len() {
+                return Err(error(EarlyExit));
+            }
+
+            // Ccc.T, KeepRefCnt = false, all reserved bits clear.
+            if op.raw != EXIT {
+                return Err(error(UnsupportedEncoding));
+            }
+
+            return translator.finish(stage).map_err(error);
+        }
+
+        translator.instruction(stage, index, op).map_err(error)?;
+    }
+
+    Err(Error {
+        index: ops.len(),
+        kind: MissingExit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic instruction words assembled from the field layouts.
+    // Every word passes through the real dependency decoder.
+    const END: u64 = 0xe300_0000_0007_000f;
+
+    const CONSTANT: [u64; 5] = [
+        0x0103_e800_0007_f000, // MOV32I R0, 0.25
+        0x0103_f000_0007_f001, // MOV32I R1, 0.50
+        0x0103_f400_0007_f002, // MOV32I R2, 0.75
+        0x0103_f800_0007_f003, // MOV32I R3, 1.00
+        END,
+    ];
+
+    const VERTEX: [u64; 5] = [
+        0xefd9_ff80_0807_ff04, // ALD.128 R4..R7, input position
+        0xeff1_ff80_0707_ff04, // AST.128 output position, R4..R7
+        0xefd9_ff80_0907_ff04, // ALD.128 R4..R7, input color
+        0xeff1_ff80_0807_ff04, // AST.128 output color, R4..R7
+        END,
+    ];
+
+    const FRAGMENT: [u64; 5] = [
+        0xe003_ff88_0ff7_ff00, // IPA.PASS R0, color.x
+        0xe003_ff88_4ff7_ff01, // IPA.PASS R1, color.y
+        0xe003_ff88_8ff7_ff02, // IPA.PASS R2, color.z
+        0xe003_ff88_cff7_ff03, // IPA.PASS R3, color.w
+        END,
+    ];
+
+    fn decoded(words: &[u64]) -> Vec<Decoded> {
+        words
+            .iter()
+            .enumerate()
+            .map(|(index, &word)| {
+                let address = (index as u64) * 8;
+                decode(address, word).expect("synthetic word must decode")
+            })
+            .collect()
+    }
+
+    fn source(stage: Stage, words: &[u64]) -> String {
+        translate(stage, &decoded(words)).expect("supported synthetic shader")
+    }
+
+    fn failure(stage: Stage, words: &[u64]) -> Error {
+        translate(stage, &decoded(words)).expect_err("must reject shader")
+    }
+
+    #[test]
+    fn dependency_recognizes_hand_encoded_forms() {
+        let vertex = decoded(&VERTEX);
+        let fragment = decoded(&FRAGMENT);
+        let constant = decoded(&CONSTANT);
+
+        assert_eq!(vertex[0].name, "Ald");
+        assert_eq!(vertex[0].emitter, "Ald");
+        assert_eq!(vertex[0].props, 1 | (1 << 2));
+
+        assert_eq!(vertex[1].name, "Ast");
+        assert_eq!(vertex[1].props, (1 << 2) | (1 << 4) | (1 << 6));
+
+        assert_eq!(fragment[0].emitter, "Ipa");
+        assert_eq!(constant[0].emitter, "Mov32i");
+        assert_eq!(constant[4].emitter, "Exit");
+        assert_eq!(constant[4].props, 1 << 14);
+    }
+
+    #[test]
+    fn constant_color_has_exact_float_bits_and_no_inputs() {
+        let msl = source(Stage::Fragment, &CONSTANT);
+
+        assert!(msl.contains("fragment FragmentOut fragmentMain()"));
+        assert!(msl.contains("float4 color0 [[color(0)]];"));
+        assert!(!msl.contains("[[stage_in]]"));
+        assert!(msl.contains(concat!(
+            "out.color0 = float4(",
+            "as_type<float>(0x3e800000u), ",
+            "as_type<float>(0x3f000000u), ",
+            "as_type<float>(0x3f400000u), ",
+            "as_type<float>(0x3f800000u));"
+        )));
+    }
+
+    #[test]
+    fn passthrough_pair_preserves_position_before_register_reuse() {
+        let vertex = source(Stage::Vertex, &VERTEX);
+        let fragment = source(Stage::Fragment, &FRAGMENT);
+
+        assert!(vertex.contains("vertex VertexOut vertexMain("));
+        assert!(fragment.contains("fragment FragmentOut fragmentMain("));
+
+        assert!(vertex.contains("position [[attribute(0)]]"));
+        assert!(vertex.contains("color [[attribute(1)]]"));
+        assert!(vertex.contains("position [[position]]"));
+        assert!(vertex.contains("color [[user(locn0)]]"));
+        assert!(fragment.contains("color [[user(locn0), center_no_perspective]]"));
+
+        assert!(vertex.contains(concat!(
+            "out.position = float4(",
+            "in.position.x, in.position.y, in.position.z, in.position.w);"
+        )));
+
+        assert!(
+            vertex.contains("out.color = float4(in.color.x, in.color.y, in.color.z, in.color.w);")
+        );
+
+        assert!(
+            fragment
+                .contains("out.color0 = float4(in.color.x, in.color.y, in.color.z, in.color.w);")
+        );
+    }
+
+    #[test]
+    fn position_only_vertex_can_pair_with_constant_fragment() {
+        let vertex = source(Stage::Vertex, &[VERTEX[0], VERTEX[1], END]);
+        let fragment = source(Stage::Fragment, &CONSTANT);
+
+        assert!(vertex.contains("out.position ="));
+        assert!(!vertex.contains("user(locn0)"));
+        assert!(!vertex.contains("attribute(1)"));
+        assert!(!fragment.contains("user(locn0)"));
+    }
+
+    #[test]
+    fn scalar_and_three_lane_attribute_transfers() {
+        let words = [
+            0xefd9_7f80_0807_ff04, // ALD.96 R4..R6, position.xyz
+            0xefd8_7f80_08c7_ff07, // ALD.32 R7, position.w
+            0xeff1_7f80_0707_ff04, // AST.96 position.xyz, R4..R6
+            0xeff0_7f80_07c7_ff07, // AST.32 position.w, R7
+            END,
+        ];
+
+        let msl = source(Stage::Vertex, &words);
+
+        assert!(msl.contains(concat!(
+            "out.position = float4(",
+            "in.position.x, in.position.y, in.position.z, in.position.w);"
+        )));
+    }
+
+    #[test]
+    fn register_arithmetic_and_implicit_ffma_addend() {
+        let words = [
+            0x0103_f000_0007_f004, // R4 = 0.5
+            0x5c98_0780_0047_0005, // R5 = R4
+            0x5c58_0000_0057_0400, // R0 = R4 + R5 = 1.0
+            0x5c68_0000_0047_0001, // R1 = R0 * R4 = 0.5
+            0x5980_0080_0057_0402, // R2 = fma(R4, R5, R1) = 0.75
+            0x5c98_0780_0ff7_0003, // R3 = RZ = 0
+            0x0c03_f800_0007_0003, // R3 = fma(R0, 1.0, R3) = 1.0
+            END,
+        ];
+
+        let ops = decoded(&words);
+
+        assert_eq!(ops[1].emitter, "MovR");
+        assert_eq!(ops[2].emitter, "FaddR");
+        assert_eq!(ops[3].emitter, "FmulR");
+        assert_eq!(ops[4].emitter, "FfmaR");
+        assert_eq!(ops[6].emitter, "Ffma32i");
+
+        let msl = translate(Stage::Fragment, &ops).unwrap();
+
+        assert!(msl.contains(concat!(
+            "const float t2 = ",
+            "as_type<float>(0x3f000000u) + as_type<float>(0x3f000000u);"
+        )));
+        assert!(msl.contains("const float t3 = t2 * as_type<float>(0x3f000000u);"));
+        assert!(msl.contains(concat!(
+            "const float t4 = fma(",
+            "as_type<float>(0x3f000000u), ",
+            "as_type<float>(0x3f000000u), t3);"
+        )));
+        assert!(msl.contains(concat!(
+            "const float t6 = fma(t2, ",
+            "as_type<float>(0x3f800000u), ",
+            "as_type<float>(0x00000000u));"
+        )));
+        assert!(msl.contains("out.color0 = float4(t2, t3, t4, t6);"));
+    }
+
+    #[test]
+    fn split_move_immediate_full_immediate_arithmetic_and_ipa_multiply() {
+        let words = [
+            0x3998_0780_0017_0000, // R0 bits = 0x00080001
+            0x0803_f000_0007_ff01, // R1 = RZ + 0.5
+            0x1e04_0000_0007_0102, // R2 = R1 * 2.0
+            0xe043_ff88_c027_ff03, // R3 = color.w * R2
+            END,
+        ];
+
+        let msl = source(Stage::Fragment, &words);
+
+        assert!(msl.contains("as_type<float>(0x00080001u)"));
+        assert!(msl.contains(concat!(
+            "const float t1 = ",
+            "as_type<float>(0x00000000u) + as_type<float>(0x3f000000u);"
+        )));
+        assert!(msl.contains("const float t2 = t1 * as_type<float>(0x40000000u);"));
+        assert!(msl.contains("const float t3 = in.color.w * t2;"));
+    }
+
+    #[test]
+    fn immediate_bit_patterns_are_emitted_without_float_text_conversion() {
+        let words = [
+            0x0108_0000_0007_f000, // negative zero
+            0x0107_f800_0007_f001, // positive infinity
+            0x0107_fc01_2347_f002, // NaN payload
+            0x0100_0000_0017_f003, // smallest positive subnormal
+            END,
+        ];
+
+        let msl = source(Stage::Fragment, &words);
+
+        for bits in ["80000000", "7f800000", "7fc01234", "00000001"] {
+            assert!(msl.contains(&format!("as_type<float>(0x{bits}u)")));
+        }
+    }
+
+    #[test]
+    fn rejects_missing_early_and_conditional_exit() {
+        assert_eq!(failure(Stage::Fragment, &[]).kind, MissingExit);
+        assert_eq!(failure(Stage::Fragment, &CONSTANT[..4]).kind, MissingExit);
+        assert_eq!(failure(Stage::Fragment, &[END, END]).kind, EarlyExit);
+        assert_eq!(
+            failure(Stage::Fragment, &[END ^ 1]).kind,
+            UnsupportedEncoding
+        );
+        assert_eq!(
+            failure(Stage::Fragment, &[END | (1 << 5)]).kind,
+            UnsupportedEncoding
+        );
+        assert_eq!(
+            failure(Stage::Fragment, &[END | (1 << 19)]).kind,
+            Predicated
+        );
+    }
+
+    #[test]
+    fn rejects_forged_decoder_metadata_and_unaligned_addresses() {
+        let original = decoded(&CONSTANT);
+
+        for forged in [
+            Decoded {
+                name: "Mov32I",
+                ..original[0]
+            },
+            Decoded {
+                emitter: "MovR",
+                ..original[0]
+            },
+            Decoded {
+                props: original[0].props ^ 1,
+                ..original[0]
+            },
+        ] {
+            let mut ops = original.clone();
+            ops[0] = forged;
+
+            assert_eq!(
+                translate(Stage::Fragment, &ops).unwrap_err(),
+                Error {
+                    index: 0,
+                    kind: DecodeMismatch,
+                }
+            );
+        }
+
+        let mut ops = original;
+        ops[1].address = 9;
+
+        assert_eq!(
+            translate(Stage::Fragment, &ops).unwrap_err().kind,
+            UnalignedAddress
+        );
+    }
+
+    #[test]
+    fn rejects_undefined_values_and_incomplete_outputs() {
+        assert_eq!(failure(Stage::Vertex, &[END]).kind, IncompletePosition);
+        assert_eq!(
+            failure(Stage::Fragment, &[END]).kind,
+            IncompleteRenderTarget
+        );
+        assert_eq!(
+            failure(
+                Stage::Fragment,
+                &[CONSTANT[0], CONSTANT[1], CONSTANT[2], END]
+            )
+            .kind,
+            IncompleteRenderTarget
+        );
+
+        assert_eq!(
+            failure(Stage::Vertex, &[VERTEX[1], END]).kind,
+            UninitializedRegister(4)
+        );
+
+        let partial_color = [
+            VERTEX[0],
+            VERTEX[1],
+            0xeff0_7f80_0807_ff04, // AST.32 color.x only
+            END,
+        ];
+
+        assert_eq!(failure(Stage::Vertex, &partial_color).kind, IncompleteColor);
+
+        // Reading the old destination is mandatory for FFMA32I.
+        assert_eq!(
+            failure(Stage::Fragment, &[0x0c03_f800_0007_ff03, END]).kind,
+            UninitializedRegister(3)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_attribute_offsets_and_register_ranges() {
+        for word in [
+            VERTEX[0] | (1 << 20), // unaligned byte offset
+            VERTEX[0] | (4 << 20), // vector crosses attribute boundary
+            0xefd9_ff80_0a07_ff04, // unsupported input attribute
+        ] {
+            assert_eq!(failure(Stage::Vertex, &[word, END]).kind, InvalidAttribute);
+        }
+
+        for word in [
+            0xefd9_ff80_0807_fffc, // ALD.128 reaches RZ
+            0xeff1_ff80_0707_fffd, // AST.128 exceeds RZ
+        ] {
+            assert_eq!(
+                failure(Stage::Vertex, &[word, END]).kind,
+                InvalidRegisterRange
+            );
+        }
+
+        assert_eq!(
+            failure(Stage::Fragment, &[CONSTANT[0] | 0xff, END]).kind,
+            InvalidRegisterRange
+        );
+
+        assert_eq!(
+            failure(Stage::Fragment, &[FRAGMENT[0] | (1 << 28), END]).kind,
+            InvalidAttribute
+        );
+    }
+
+    #[test]
+    fn rejects_predication_and_unsupported_attribute_modes() {
+        for word in [CONSTANT[0] ^ (1 << 16), CONSTANT[0] | (1 << 19)] {
+            assert_eq!(failure(Stage::Fragment, &[word, END]).kind, Predicated);
+        }
+
+        for word in [
+            VERTEX[0] | (1 << 31), // patch
+            VERTEX[0] | (1 << 32), // output load
+            VERTEX[0] ^ (1 << 8),  // non-RZ address register
+            VERTEX[0] ^ (1 << 39), // non-RZ primitive register
+            VERTEX[1] | (1 << 31), // patch store
+        ] {
+            assert_eq!(
+                failure(Stage::Vertex, &[word, END]).kind,
+                UnsupportedEncoding
+            );
+        }
+
+        for word in [
+            FRAGMENT[0] | (1 << 38), // indexed IPA
+            FRAGMENT[0] | (1 << 51), // saturation
+            FRAGMENT[0] | (1 << 52), // alternate sampling
+            FRAGMENT[0] | (2 << 54), // IPA.Constant
+            FRAGMENT[0] ^ (1 << 47), // non-PT source predicate
+            FRAGMENT[0] | (1 << 50), // inverted source predicate
+        ] {
+            assert_eq!(
+                failure(Stage::Fragment, &[word, END]).kind,
+                UnsupportedEncoding
+            );
+        }
+
+        assert_eq!(failure(Stage::Fragment, &VERTEX).kind, WrongStage);
+        assert_eq!(failure(Stage::Vertex, &FRAGMENT).kind, WrongStage);
+    }
+
+    #[test]
+    fn rejects_arithmetic_modifiers_memory_and_control_flow() {
+        for word in [
+            CONSTANT[0] ^ (1 << 12),           // partial MOV32I quad mask
+            0x5c98_0780_0047_0005 ^ (1 << 39), // partial MOV quad mask
+            0x5c58_0000_0057_0400 | (1 << 39), // rounding
+            0x5c58_0000_0057_0400 | (1 << 44), // FTZ
+            0x5c58_0000_0057_0400 | (1 << 47), // write CC
+            0x5c58_0000_0057_0400 | (1 << 48), // negate
+            0x5c68_0000_0047_0001 | (1 << 41), // scale
+            0x5980_0080_0057_0402 | (1 << 50), // saturation
+            0x5980_0080_0057_0402 | (1 << 53), // FMZ mode
+            0x4c98_0780_0007_0000,             // MOV constant buffer
+            0xeed0_0000_0007_0000,             // LDG
+            0xe240_0000_0007_0000,             // BRA
+            0xe330_0000_0007_000f,             // KIL
+        ] {
+            let error = failure(Stage::Fragment, &[word, END]);
+
+            assert_eq!(error.index, 0, "word {word:#018x}");
+            assert_eq!(error.kind, UnsupportedEncoding, "word {word:#018x}");
+        }
+    }
+
+    #[test]
+    fn bounds_instruction_count_and_expression_growth() {
+        let oversized = vec![END; MAX_INSTRUCTIONS + 1];
+
+        assert_eq!(failure(Stage::Fragment, &oversized).kind, InstructionLimit);
+
+        let mut words = CONSTANT[..4].to_vec();
+
+        // R0 = fma(R0, R0, R0), repeatedly. Recursive string substitution
+        // would expand exponentially. Immutable temporaries stay linear.
+        words.resize(MAX_INSTRUCTIONS - 1, 0x5980_0000_0007_0000);
+        words.push(END);
+
+        let msl = source(Stage::Fragment, &words);
+
+        assert!(msl.len() <= MAX_SOURCE_BYTES);
+        assert_eq!(msl.matches("const float t").count(), MAX_INSTRUCTIONS - 5);
+        assert!(msl.contains("fma(t4, t4, t4)"));
+    }
+
+    #[test]
+    fn accepts_canonical_nop_and_schedule_address_gaps() {
+        let mut words = vec![NOP];
+        words.extend_from_slice(&CONSTANT);
+
+        let mut ops = decoded(&words);
+
+        for op in &mut ops[3..] {
+            op.address += 8;
+        }
+
+        let msl = translate(Stage::Fragment, &ops).unwrap();
+        assert_eq!(msl, source(Stage::Fragment, &CONSTANT));
+    }
+}
