@@ -1,5 +1,6 @@
 //! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
 //! Only a bounded subset is implemented. Unsupported calls stop the process.
+mod threads;
 use crate::{
     ALIAS_REGION, ALIAS_REGION_SIZE, COUNTER_HZ, EXCEPTION_CONTEXT, Error, HEAP, HEAP_SIZE, Life,
     MEMORY_BUDGET, Object, Process, Result, STACK_REGION, STACK_REGION_SIZE, STACK_TOP, Thread,
@@ -22,11 +23,14 @@ const INVALID_COMBINATION: u64 = kernel(116);
 const TABLE_FULL: u64 = kernel(105);
 const INVALID_MEMORY: u64 = kernel(106);
 const PERMISSION: u64 = kernel(108);
+const INVALID_PRIORITY: u64 = kernel(112);
+const INVALID_CORE: u64 = kernel(113);
 const INVALID_HANDLE: u64 = kernel(114);
 const TIMEOUT: u64 = kernel(117);
 const CANCELLED: u64 = kernel(118);
 const INVALID_ENUM: u64 = kernel(120);
 const NOT_FOUND: u64 = kernel(121);
+const INVALID_THREAD: u64 = kernel(122);
 const INVALID_STATE: u64 = kernel(125);
 const OVER_LIMIT: u64 = kernel(132);
 
@@ -413,13 +417,14 @@ impl Process {
                 return Ok(());
             }
             8 => {
-                let chosen = if x[5] as i32 == -2 {
-                    self.threads[i].core as u64
-                } else {
-                    x[5]
+                let chosen = match x[5] as i32 {
+                    -2 => i32::from(self.default_core),
+                    value => value,
                 };
-                if x[4] >= 64 || chosen > 3 {
-                    INVALID_ENUM
+                if !(0..4).contains(&chosen) {
+                    INVALID_CORE
+                } else if x[4] as u32 >= 64 {
+                    INVALID_PRIORITY
                 } else {
                     match self.create_thread(x[1], x[2], x[3], x[4] as u8, chosen as u8) {
                         Ok(handle) => {
@@ -469,12 +474,13 @@ impl Process {
             },
             0xe => match thread_index(self, i, x[2] as u32) {
                 Some(t) => {
-                    value = self.threads[t].core as u64;
-                    second = 1 << value;
+                    value = self.threads[t].preferred as u64;
+                    second = self.threads[t].affinity;
                     0
                 }
                 None => INVALID_HANDLE,
             },
+            0xf => self.assign_cores(i, x[0] as u32, x[1] as i32, x[2]),
             0x10 => self.threads[i].core as u64,
             0x11 | 0x12 | 0x17 => match self.objects.get(x[0] as u32) {
                 Some(Object::Event { flag, writable }) if svc != 0x11 || *writable => {
@@ -647,6 +653,8 @@ impl Process {
                 Err(code) => code,
             },
             0x2c | 0x2d => self.physical_pages(x[0], x[1], svc == 0x2d),
+            0x32 => self.set_activity(i, x[0] as u32, x[1] & 1 != 0),
+            0x33 => self.read_thread_context(i, x[1] as u32, x[0]),
             0x45 => {
                 let flag = Rc::new(Cell::new(false));
                 match self.objects.insert(Object::Event {

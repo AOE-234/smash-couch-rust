@@ -156,3 +156,134 @@ fn address_wait_does_not_block_the_mac_or_lose_a_signal() {
         );
     }
 }
+
+#[cfg(test)]
+mod activity {
+    use super::*;
+    use crate::handles::CURRENT_THREAD;
+    use ryubing_cpu::Memory;
+    fn call(p: &mut Process, svc: u16, args: &[u64]) -> [u64; 3] {
+        p.threads[0].cpu.x[..args.len()].copy_from_slice(args);
+        p.supervise(0, svc).unwrap();
+        p.threads[0].cpu.x[..3].try_into().unwrap()
+    }
+    fn result(v: u64) -> u64 {
+        1 | (v << 9)
+    }
+    #[test]
+    fn process_default_preferred_and_running_cores_are_independent() {
+        let (mut p, child) = two_threads();
+        let current = CURRENT_THREAD as u64;
+        let child = child as u64;
+        assert_eq!(call(&mut p, 15, &[current, 2, 4])[0], 0);
+        assert_eq!(call(&mut p, 16, &[])[0], 2);
+        assert_eq!(call(&mut p, 14, &[0, 0, current]), [0, 2, 4]);
+        let [result, h, _] = call(
+            &mut p,
+            8,
+            &[0, CODE, 0, STACK_TOP - 1024, 12, (-2i32) as u64],
+        );
+        assert_eq!(result, 0);
+        assert_eq!(call(&mut p, 14, &[0, 0, h]), [0, 0, 1]);
+        assert_eq!(call(&mut p, 15, &[current, (-2i32) as u64, 0])[0], 0);
+        assert_eq!(call(&mut p, 16, &[])[0], 0);
+        assert_eq!(call(&mut p, 15, &[child, 2, 5])[0], 0);
+        assert_eq!(call(&mut p, 14, &[0, 0, child]), [0, 2, 5]);
+        assert_eq!(p.threads[1].core, 0);
+        assert_eq!(call(&mut p, 15, &[child, (-3i32) as u64, 6])[0], 0);
+        assert_eq!(p.threads[1].core, 2);
+        assert_eq!(call(&mut p, 15, &[child, u64::MAX, 10])[0], 0);
+        assert_eq!(call(&mut p, 14, &[0, 0, child]), [0, u64::MAX, 10]);
+        assert_eq!(p.threads[1].core, 3);
+        assert_eq!(
+            call(&mut p, 15, &[child, (-3i32) as u64, 15])[0],
+            1 | (116 << 9)
+        );
+    }
+    #[test]
+    fn bad_affinity_never_changes_the_worker_or_allocates_a_thread() {
+        let (mut p, child) = two_threads();
+        let h = child as u64;
+        for (target, preferred, mask, code) in [
+            (h, 4, 1, 113),
+            (h, 0, 16, 113),
+            (h, 0, 0, 116),
+            (h, 2, 2, 116),
+            (h, -3, 4, 116),
+            (h, -4, 15, 113),
+            (0, 0, 0, 116),
+            (0, 0, 1, 114),
+        ] {
+            assert_eq!(
+                call(&mut p, 15, &[target, preferred as u64, mask])[0],
+                result(code)
+            );
+            assert_eq!(call(&mut p, 14, &[0, 0, h]), [0, 0, 1]);
+        }
+        for (priority, core, code) in [(23, 4, 113), (64, 3, 112), (64, 4, 113)] {
+            assert_eq!(
+                call(&mut p, 8, &[0, CODE, 0, STACK_TOP - 4096, priority, core])[0],
+                result(code)
+            );
+        }
+        assert_eq!(p.threads.len(), 2);
+    }
+    #[test]
+    fn pausing_does_not_consume_or_restart_sleep_and_ordinary_handles_are_required() {
+        let (mut p, child) = two_threads();
+        let h = child as u64;
+        let own = p.threads[0].cpu.x[1];
+        for (handle, code) in [(own, 122), (CURRENT_THREAD as u64, 114), (0, 114)] {
+            assert_eq!(call(&mut p, 0x32, &[handle, 1])[0], result(code));
+            assert_eq!(call(&mut p, 0x33, &[0, handle])[0], result(code));
+        }
+        assert_eq!(call(&mut p, 0x33, &[0, h])[0], result(125));
+        assert_eq!(call(&mut p, 0x32, &[h, 0])[0], result(125));
+        p.threads[1].life = Life::Sleep(333);
+        assert_eq!(call(&mut p, 0x32, &[h, 1])[0], 0);
+        assert_eq!(call(&mut p, 0x32, &[h, 1])[0], result(125));
+        p.next = 1;
+        p.run(1, 332).unwrap();
+        assert_eq!(p.threads[1].life, Life::Sleep(333));
+        p.run(1, 333).unwrap();
+        assert_eq!(p.threads[1].life, Life::Ready);
+        assert_eq!(p.threads[1].cpu.x[0], 0);
+        assert_eq!(call(&mut p, 0x32, &[h, 0])[0], 0);
+        p.run(1, 334).unwrap();
+        assert_eq!(p.threads[1].cpu.x[0], 1);
+        for life in [Life::New, Life::Dead] {
+            p.threads[1].life = life;
+            assert_eq!(call(&mut p, 0x32, &[h, 1])[0], result(125));
+        }
+    }
+    #[test]
+    fn full_paused_context_matches_the_64_bit_record_and_never_partially_writes() {
+        let (mut p, h) = two_threads();
+        let h = h as u64;
+        assert_eq!(call(&mut p, 0x32, &[h, 1])[0], 0);
+        let c = &mut p.threads[1].cpu;
+        c.nzcv = ryubing_cpu::Nzcv::from_bits(11);
+        c.fpcr = 0x11223344;
+        c.fpsr = 0xaabbccdd;
+        c.vectors.v = std::array::from_fn(|i| (i as u128 + 1) * 0x02010101020202020103040506070809);
+        c.x = std::array::from_fn(|i| 0x1122_3344_5566_0077 + ((i as u64) << 8));
+        c.sp = 0x2233445566778890;
+        c.pc = 0x1c22ccf0;
+        let mut expected = Vec::new();
+        expected.extend(
+            c.x.into_iter()
+                .chain([c.sp, c.pc, 0xb0000000])
+                .flat_map(u64::to_le_bytes),
+        );
+        expected.extend(c.vectors.v.into_iter().flat_map(u128::to_le_bytes));
+        expected.extend([0x44, 0x33, 0x22, 0x11, 0xdd, 0xcc, 0xbb, 0xaa]);
+        expected.extend(c.tpidrro_el0.to_le_bytes());
+        assert_eq!(expected.len(), 0x320);
+        let base = STACK_TOP - 0x320;
+        p.memory.write(base, &[0xa5; 0x320]).unwrap();
+        assert_eq!(call(&mut p, 0x33, &[base + 1, h])[0], result(106));
+        assert_eq!(p.memory.bytes::<0x320>(base).unwrap(), [0xa5; 0x320]);
+        assert_eq!(call(&mut p, 0x33, &[base, h])[0], 0);
+        assert_eq!(&p.memory.bytes::<0x320>(base).unwrap()[..], expected);
+    }
+}

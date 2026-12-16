@@ -93,6 +93,9 @@ struct Thread {
     cancel_pending: bool,
     priority: u8,
     core: u8,
+    preferred: i32,
+    affinity: u64,
+    paused: bool,
 }
 pub struct Process {
     pub memory: AddressSpace,
@@ -106,6 +109,7 @@ pub struct Process {
     physical_memory: u64,
     entropy: [u64; 4],
     title_id: u64,
+    default_core: u8,
     counter: u64,
     next: usize,
     last_thread_id: u64,
@@ -239,6 +243,7 @@ impl Process {
             arbiter: Default::default(),
             heap_size: 0,
             title_id,
+            default_core: core,
             counter: 0,
             next: 0,
             last_thread_id: 0,
@@ -313,6 +318,9 @@ impl Process {
             cancel_pending: false,
             priority,
             core,
+            preferred: i32::from(core),
+            affinity: 1 << core,
+            paused: false,
         };
         if id < self.threads.len() {
             self.threads[id] = replacement;
@@ -397,7 +405,7 @@ impl Process {
             let n = self.threads.len();
             let Some(index) = (0..n)
                 .map(|off| (self.next + off) % n)
-                .filter(|&i| self.threads[i].life == Life::Ready)
+                .filter(|&i| self.threads[i].life == Life::Ready && !self.threads[i].paused)
                 .min_by_key(|&i| self.effective_priority(i))
             else {
                 if self
