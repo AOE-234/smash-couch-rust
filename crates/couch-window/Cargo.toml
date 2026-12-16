@@ -17,3 +17,4 @@ objc2-app-kit = {version="0.3.2", default-features=false, features=[
     "objc2-core-foundation","objc2-uniform-type-identifiers","libc"
 ]}
 objc2-uniform-type-identifiers = {version="0.3.2",default-features=false,features=["std","UTType"]}
+objc2-quartz-core = {version="0.3.2",default-features=false,features=["std","CADisplayLink","CALayer","objc2-core-foundation"]}

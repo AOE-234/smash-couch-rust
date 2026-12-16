@@ -279,7 +279,7 @@ impl Cpu {
             return Outcome::Continue;
         }
 
-        if self.alu(op) {
+        if self.alu(op) || ryubing_cpu_vector::execute(op, &mut self.x, &mut self.vectors.v) {
             self.pc = next;
             return Outcome::Continue;
         }

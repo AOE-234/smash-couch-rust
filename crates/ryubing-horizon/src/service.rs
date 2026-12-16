@@ -2,6 +2,7 @@
 //! as host file names, network destinations, or operating system handles.
 mod application;
 mod sound;
+mod video;
 use crate::{
     Error, HID_SIZE, Result,
     handles::{CURRENT_PROCESS, Handles},
@@ -25,6 +26,7 @@ pub(super) enum Service {
     HidResource,
     Application(am::Service),
     Display(vi::Service),
+    Video,
     AudioManager,
     Audio(audio::SessionId),
 }
@@ -40,6 +42,10 @@ pub(super) enum Object {
     Channel(Service),
     Domain(Rc<RefCell<Domain>>),
     HidMemory,
+    Transfer {
+        start: u64,
+        size: u64,
+    },
     Event {
         flag: Rc<Cell<bool>>,
         writable: bool,
@@ -77,6 +83,7 @@ pub(super) struct Services {
     pub active: bool,
     pub applet: am::Applet<application::Host>,
     pub sound: Option<audio::Manager>,
+    pub video: video::Video,
 }
 #[derive(Default)]
 struct Answer {
@@ -179,6 +186,7 @@ impl Services {
             active: false,
             applet: application::new(),
             sound: None,
+            video: video::Video::default(),
         }
     }
     pub fn signaled(&self, signal: &Signal) -> bool {
@@ -234,7 +242,12 @@ impl Services {
         }
         true
     }
-    fn dispatch(&mut self, service: Service, call: &mut Call<'_>) -> Result<Answer> {
+    fn dispatch(
+        &mut self,
+        service: Service,
+        call: &mut Call<'_>,
+        objects: &Handles<Object>,
+    ) -> Result<Answer> {
         let cmd = call.cmd;
         let answer = match service {
             Service::Manager => match cmd {
@@ -246,6 +259,7 @@ impl Services {
                         return Err(Error::Ipc);
                     }
                     Answer::child(match &name[..n] {
+                        b"nvdrv" => Service::Video,
                         b"hid" => Service::Hid,
                         b"appletOE" => Service::Application(am::ROOT),
                         b"vi:u" => Service::Display(vi::Service::Root),
@@ -255,6 +269,7 @@ impl Services {
                 }
                 _ => return Err(Error::Service("service manager", cmd)),
             },
+            Service::Video => self.video(call, objects)?,
             Service::Hid => match cmd {
                 0 => Answer::child(Service::HidResource),
                 100 => {
@@ -388,7 +403,7 @@ impl Services {
                 }
                 _ => return Err(Error::Ipc),
             };
-            self.dispatch(service, &mut call)?
+            self.dispatch(service, &mut call, objects)?
         } else {
             return Err(Error::Ipc);
         };

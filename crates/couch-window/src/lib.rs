@@ -2,6 +2,7 @@
 //! main thread. Closing the window reports a request to the owning program,
 //! which decides when it is safe to finish a session.
 #![cfg(target_os = "macos")]
+mod refresh;
 pub use objc2::MainThreadMarker;
 pub use objc2::rc::{Retained, autoreleasepool};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -12,6 +13,7 @@ use objc2_foundation::{
     NSString, NSURL,
 };
 use objc2_uniform_type_identifiers::UTType;
+pub use refresh::Refresh;
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf, time::Duration};
 
 pub const QUIT: isize = -1;

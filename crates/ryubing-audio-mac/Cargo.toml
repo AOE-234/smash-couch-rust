@@ -1,0 +1,12 @@
+[package]
+name="ryubing-audio-mac"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+publish.workspace=true
+description="Native 48 kHz stereo output for the Rust player"
+
+[target.'cfg(target_os="macos")'.dependencies]
+objc2-audio-toolbox = {version="0.3.2",default-features=false,features=["std","AudioQueue","objc2-core-audio-types","objc2-core-foundation"]}
+objc2-core-audio-types = {version="0.3.2",default-features=false,features=["std","CoreAudioBaseTypes"]}
+ryubing-audio-out = {path="../ryubing-audio-out"}

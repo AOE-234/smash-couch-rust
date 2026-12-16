@@ -154,6 +154,45 @@ impl Process {
         self.memory.write(addr, &reply)?;
         Ok(0)
     }
+    fn overlaps_transfer(&self, start: u64, size: u64) -> bool {
+        let Some(end) = start.checked_add(size) else {
+            return true;
+        };
+        self.objects.values().any(|obj|matches!(obj,Object::Transfer{start:a,size:n} if *a<end && start<a.saturating_add(*n)))
+    }
+    fn transfer(&mut self, start: u64, size: u64, permission: u64) -> (u64, u64) {
+        use crate::memory::PAGE;
+        if !start.is_multiple_of(PAGE) {
+            return (INVALID_ADDRESS, 0);
+        }
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return (INVALID_SIZE, 0);
+        }
+        let perm = match permission {
+            0 => Permissions::None,
+            1 => Permissions::Read,
+            3 => Permissions::ReadWrite,
+            _ => return (PERMISSION, 0),
+        };
+        let block = self.memory.query(start);
+        if block.state != State::Heap
+            || block.permissions != Permissions::ReadWrite
+            || start
+                .checked_add(size)
+                .is_none_or(|end| end > block.start + block.size)
+            || self.overlaps_transfer(start, size)
+        {
+            return (INVALID_MEMORY, 0);
+        }
+        let Some(id) = self.objects.insert(Object::Transfer { start, size }) else {
+            return (TABLE_FULL, 0);
+        };
+        if self.memory.protect(start, size, perm).is_err() {
+            self.objects.close(id);
+            return (INVALID_MEMORY, 0);
+        }
+        (0, id as u64)
+    }
     pub(super) fn supervise(&mut self, i: usize, svc: u16) -> Result<()> {
         let x = self.threads[i].cpu.x;
         let mut value = 0;
@@ -162,6 +201,10 @@ impl Process {
             1 => {
                 if x[1] & 0xffff_fffe_001f_ffff != 0 {
                     INVALID_SIZE
+                } else if x[1] < self.heap_size
+                    && self.overlaps_transfer(HEAP + x[1], self.heap_size - x[1])
+                {
+                    INVALID_MEMORY
                 } else if x[1] > HEAP_SIZE
                     || self.memory.resize_heap(HEAP, self.heap_size, x[1]).is_err()
                 {
@@ -180,7 +223,9 @@ impl Process {
                     _ => None,
                 };
                 if let Some(p) = perm {
-                    if self.memory.protect(x[0], x[1], p).is_ok() {
+                    if !self.overlaps_transfer(x[0], x[1])
+                        && self.memory.protect(x[0], x[1], p).is_ok()
+                    {
                         0
                     } else {
                         INVALID_MEMORY
@@ -314,7 +359,15 @@ impl Process {
                     INVALID_MEMORY
                 }
             }
+            0x15 => {
+                let (result, h) = self.transfer(x[1], x[2], x[3]);
+                value = h;
+                result
+            }
             0x16 => {
+                if let Some(Object::Transfer { start, size }) = self.objects.get(x[0] as u32) {
+                    self.memory.protect(*start, *size, Permissions::ReadWrite)?;
+                }
                 if self.services.close(&mut self.objects, x[0] as u32) {
                     0
                 } else {
@@ -442,7 +495,7 @@ impl Process {
         cpu.x[0] = status;
         if matches!(
             svc,
-            1 | 6 | 8 | 0xc | 0xe | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 | 0x45
+            1 | 6 | 8 | 0xc | 0xe | 0x15 | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 | 0x45
         ) {
             cpu.x[1] = value
         }

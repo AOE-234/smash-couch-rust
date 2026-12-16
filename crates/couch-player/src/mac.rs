@@ -1,4 +1,5 @@
 //! Mac player shell. Display the waiting screen only after a program is accepted.
+mod screen;
 use super::{Launch, Player, Result};
 use couch_window::{ACCENT, Desktop, ESCAPE, INK, MUTED, MainThreadMarker, QUIT, autoreleasepool};
 
@@ -39,10 +40,44 @@ pub fn run(launch: Launch) -> Result<()> {
         if fullscreen {
             window.toggle_full_screen();
         }
+        let refresh = couch_window::Refresh::new(&window);
+        let mut screen: Option<screen::Screen> = None;
+        let mut foreground = true;
+        let mut sound: Option<ryubing_audio_mac::Output> = None;
         while autoreleasepool(|_| -> Result<bool> {
+            if refresh.take() {
+                player.process.display_refresh()
+            }
+            if foreground != window.is_front() {
+                foreground = window.is_front();
+                player.process.set_foreground(foreground)?;
+            }
             let Some(delay) = player.advance()? else {
                 return Ok(false);
             };
+            if !window.window.isMiniaturized()
+                && let Some(picture) = player.process.picture()?
+            {
+                if screen.is_none() {
+                    screen = Some(screen::Screen::open(&window)?);
+                }
+                if let Some(output) = screen.as_mut() {
+                    output.present(&picture)?;
+                }
+            }
+            if player.process.sound_active() {
+                if sound.is_none() {
+                    sound = Some(ryubing_audio_mac::Output::open()?);
+                }
+                if let Some(output) = sound.as_mut() {
+                    output.fill(|samples| -> Result<()> {
+                        player.process.audio_samples(samples)?;
+                        Ok(())
+                    })?;
+                }
+            } else {
+                sound = None;
+            }
             window.events(delay);
             while let Some(tag) = window.click() {
                 if matches!(tag, QUIT | ESCAPE) {
@@ -51,6 +86,9 @@ pub fn run(launch: Launch) -> Result<()> {
             }
             Ok(window.is_open())
         })? {}
+        if let Some(output) = screen.as_mut() {
+            output.finish()?;
+        }
         Ok(())
     })
 }

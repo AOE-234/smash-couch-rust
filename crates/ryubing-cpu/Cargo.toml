@@ -13,3 +13,4 @@ path = "src/lib.rs"
 
 [dependencies]
 ryubing-cpu-transfers = { path = "../ryubing-cpu-transfers" }
+ryubing-cpu-vector = { path = "../ryubing-cpu-vector" }

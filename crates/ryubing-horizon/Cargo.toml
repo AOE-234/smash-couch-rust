@@ -21,3 +21,4 @@ ryubing-display = { path = "../ryubing-display" }
 ryubing-audio-out = { path = "../ryubing-audio-out" }
 ryubing-hid = { path = "../ryubing-hid" }
 ryubing-audio = {path="../ryubing-audio"}
+ryubing-nvdrv = { path = "../ryubing-nvdrv" }

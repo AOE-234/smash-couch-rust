@@ -15,3 +15,5 @@ rustix = {version="1.1",features=["fs"]}
 
 [target.'cfg(target_os = "macos")'.dependencies]
 couch-window = {path="../couch-window"}
+ryubing-metal = {path="../ryubing-metal"}
+ryubing-audio-mac = {path="../ryubing-audio-mac"}

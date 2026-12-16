@@ -27,6 +27,8 @@ const QUANTUM: u64 = 4096;
 pub enum Error {
     #[error(transparent)]
     Memory(#[from] Fault),
+    #[error(transparent)]
+    Graphics(#[from] gpu::Error),
     #[error("This preview only supports 64-bit programs.")]
     Architecture,
     #[error("The program has no valid entry point.")]
