@@ -46,7 +46,11 @@ impl RenderQueue {
     }
 }
 
-pub struct Output {
+// If synchronous disposal itself fails, macOS may still own the queue and
+// callback pointer. Do not open further devices in this player process.
+static DISPOSAL_FAILED: AtomicBool = AtomicBool::new(false);
+pub struct Output(Option<Device>);
+struct Device {
     queue: AudioQueueRef,
     buffers: [AudioQueueBufferRef; SLOTS],
     state: Arc<RenderQueue>,
@@ -100,6 +104,11 @@ unsafe extern "C-unwind" fn completed(
 
 impl Output {
     pub fn open() -> io::Result<Self> {
+        if DISPOSAL_FAILED.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "The Mac could not release the previous audio output. Reopen the player.",
+            ));
+        }
         let mut format = AudioStreamBasicDescription {
             mSampleRate: TARGET_SAMPLE_RATE as f64,
             mFormatID: kAudioFormatLinearPCM,
@@ -129,7 +138,7 @@ impl Output {
         if queue.is_null() {
             return Err(io::Error::other("Your Mac has no current sound output."));
         }
-        let mut output = Self {
+        let mut output = Device {
             queue,
             buffers: [ptr::null_mut(); SLOTS],
             state,
@@ -152,11 +161,33 @@ impl Output {
                 }
             }
         }
-        Ok(output)
+        Ok(Self(Some(output)))
     }
+    pub fn fill<E: From<io::Error>>(
+        &mut self,
+        source: impl FnMut(&mut [i16]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        with_device(&mut self.0, |device| device.fill(source))
+    }
+}
+
+/// A failed or unwound fill may have enqueued only part of the initial
+/// buffers. Drop the owner on every failure. Never recover that same queue.
+fn with_device<T, E: From<io::Error>>(
+    slot: &mut Option<T>,
+    fill: impl FnOnce(&mut T) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut device = slot
+        .take()
+        .ok_or_else(|| io::Error::other("The Mac audio output is closed."))?;
+    fill(&mut device)?;
+    *slot = Some(device);
+    Ok(())
+}
+impl Device {
     /// Never consume more guest samples than we can enqueue. Only the audio
     /// callback removes blocks. The caller is the sole producer.
-    pub fn fill<E: From<io::Error>>(
+    fn fill<E: From<io::Error>>(
         &mut self,
         mut source: impl FnMut(&mut [i16]) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -186,12 +217,13 @@ impl Output {
         Ok(())
     }
 }
-impl Drop for Output {
+impl Drop for Device {
     fn drop(&mut self) {
         self.state.stopped.store(true, Ordering::Release);
         // SAFETY: Disposal outside the callback is synchronous. A failed
         // disposal must never leave a dangling callback context.
         if unsafe { AudioQueueDispose(self.queue, true) } != 0 {
+            DISPOSAL_FAILED.store(true, Ordering::Release);
             std::mem::forget(Arc::clone(&self.state));
         }
     }
@@ -200,6 +232,33 @@ impl Drop for Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_or_interrupted_fill_cannot_reuse_owned_buffers() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut slot = Some(0);
+        with_device(&mut slot, |n| {
+            *n += 1;
+            status(0)
+        })
+        .unwrap();
+        assert_eq!(slot, Some(1));
+        assert!(
+            with_device(&mut slot, |n| {
+                *n += 1;
+                status(-1)
+            })
+            .is_err()
+        );
+        assert!(with_device(&mut slot, |_| -> io::Result<()> { panic!("retried") }).is_err());
+        slot = Some(0);
+        let fill = || {
+            with_device(&mut slot, |_| -> io::Result<()> {
+                panic!("source interrupted")
+            })
+        };
+        assert!(catch_unwind(AssertUnwindSafe(fill)).is_err());
+        assert!(slot.is_none());
+    }
     #[test]
     fn output_has_a_finite_capacity_and_uses_silence_on_underrun() {
         let state = RenderQueue::new();

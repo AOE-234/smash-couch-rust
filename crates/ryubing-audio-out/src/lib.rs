@@ -427,6 +427,7 @@ impl BufferCounts {
 #[derive(Debug)]
 pub struct Session {
     id: usize,
+    playback: u64,
     config: AudioOutputConfiguration,
     driver: DriverConfig,
     state: AudioDeviceState,
@@ -451,6 +452,7 @@ impl Session {
             config,
             driver,
             state: AudioDeviceState::Stopped,
+            playback: 0,
             event,
             buffers: VecDeque::with_capacity(AUDIO_DEVICE_BUFFER_COUNT_MAX),
             released: 0,
@@ -603,6 +605,10 @@ impl Session {
         if self.state == AudioDeviceState::Started {
             return Err(ResultCode::OperationFailed);
         }
+        self.playback = self
+            .playback
+            .checked_add(1)
+            .ok_or(ResultCode::OperationFailed)?;
         self.state = AudioDeviceState::Started;
         self.flush_to_hardware();
         self.hardware_volume = self.requested_volume;
@@ -919,6 +925,13 @@ impl Manager {
         Ok(())
     }
 
+    /// Session IDs distinguish close/reopen. The start counter also
+    /// distinguishes stop/start in a single timeslice, before a host pull.
+    pub fn stream(&self) -> Option<(SessionId, u64)> {
+        let id = self.selected?;
+        let session = self.session(id).ok()?;
+        (session.state() == AudioDeviceState::Started).then_some((id, session.playback))
+    }
     pub fn selected_output(&self) -> Option<SessionId> {
         self.selected
     }

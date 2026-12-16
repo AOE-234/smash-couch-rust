@@ -3,10 +3,7 @@
 //! an entire pending queue as if the samples had played.
 use super::*;
 use crate::Process;
-use audio::{
-    AudioDeviceState, AudioInputConfiguration, AudioResult, AudioUserBuffer, DriverConfig,
-    ResultCode,
-};
+use audio::{AudioInputConfiguration, AudioResult, AudioUserBuffer, DriverConfig, ResultCode};
 const MAX_PCM: usize = 1024 * 1024;
 const NAME_LEN: usize = 0x100;
 
@@ -235,12 +232,11 @@ fn audio_port(
     Ok(out)
 }
 impl Process {
+    pub fn sound_stream(&self) -> Option<(audio::SessionId, u64)> {
+        self.services.sound.as_ref()?.stream()
+    }
     pub fn sound_active(&self) -> bool {
-        self.services.sound.as_ref().is_some_and(|a| {
-            a.selected_output()
-                .and_then(|id| a.session(id).ok())
-                .is_some_and(|s| s.state() == AudioDeviceState::Started)
-        })
+        self.sound_stream().is_some()
     }
     pub fn audio_samples(&mut self, out: &mut [i16]) -> Result<usize> {
         let Some(a) = self.services.sound.as_mut() else {
@@ -261,6 +257,43 @@ mod tests {
     use crate::memory::{PAGE, State};
     use ryubing_ipc::{BufferDescriptor, Command, Descriptors};
 
+    #[test]
+    fn a_restart_or_reused_id_changes_the_stream_between_pulls() {
+        use audio::command::{START, STOP};
+        let mut m = driver().unwrap();
+        let open = |m: &mut audio::Manager| m.open_audio_out("", Default::default()).unwrap().id;
+        let mut buf = [0; 128];
+        Command::default().write(&mut buf, 0).unwrap();
+        let mut call = Call {
+            req: &Request::decode(&buf, 0, false).unwrap(),
+            memory: &mut AddressSpace::new(),
+            counter: 0,
+            cmd: START,
+        };
+        let id = open(&mut m);
+        audio_port(&mut m, id, &mut call).unwrap();
+        let first = m.stream().unwrap();
+        assert!(audio_port(&mut m, id, &mut call).is_err());
+        assert_eq!(m.stream(), Some(first));
+        call.cmd = STOP;
+        audio_port(&mut m, id, &mut call).unwrap();
+        assert!(m.stream().is_none());
+        call.cmd = START;
+        audio_port(&mut m, id, &mut call).unwrap();
+        assert_eq!(m.stream(), Some((id, first.1 + 1)));
+        m.close(id).unwrap();
+        assert!(m.stream().is_none());
+        let next = open(&mut m);
+        assert_eq!(next.index(), id.index());
+        audio_port(&mut m, next, &mut call).unwrap();
+        assert_ne!(m.stream().unwrap(), first);
+        // Playback generations belong to one manager, even on the same thread.
+        let current = m.stream();
+        let mut other = driver().unwrap();
+        let second = open(&mut other);
+        audio_port(&mut other, second, &mut call).unwrap();
+        assert_eq!(m.stream(), current);
+    }
     #[test]
     fn released_audio_does_not_clear_unwritten_guest_slots() {
         let mut m = driver().unwrap();

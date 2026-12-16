@@ -45,6 +45,7 @@ pub fn run(launch: Launch) -> Result<()> {
         let mut foreground = true;
         let mut last_close_status = None;
         let mut sound: Option<ryubing_audio_mac::Output> = None;
+        let mut stream = None;
         while autoreleasepool(|_| -> Result<bool> {
             player
                 .process
@@ -59,7 +60,13 @@ pub fn run(launch: Launch) -> Result<()> {
             let Some(delay) = player.advance()? else {
                 return Ok(false);
             };
-            if player.process.sound_active() {
+            let active = player.process.sound_stream();
+            if stream != active {
+                // Drop queued PCM before opening the next physical output.
+                sound = None;
+                stream = active;
+            }
+            if active.is_some() {
                 if sound.is_none() {
                     sound = Some(ryubing_audio_mac::Output::open()?);
                 }
@@ -69,8 +76,6 @@ pub fn run(launch: Launch) -> Result<()> {
                         Ok(())
                     })?;
                 }
-            } else {
-                sound = None;
             }
             let visible = window.can_draw();
             let ready = if let Some(output) = screen.as_mut() {
