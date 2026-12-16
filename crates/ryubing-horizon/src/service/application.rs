@@ -134,16 +134,7 @@ impl Services {
     }
     pub(super) fn display(&mut self, service: vi::Service, call: &mut Call<'_>) -> Result<Answer> {
         let cmd = call.cmd;
-        let n = match (service, cmd) {
-            (vi::Service::Root, 0) => 4,
-            (vi::Service::ApplicationDisplay, 1010) => 64,
-            (vi::Service::ApplicationDisplay, 1020 | 1102 | 2021 | 5202) => 8,
-            (vi::Service::ApplicationDisplay, 2020) => 80,
-            (vi::Service::ApplicationDisplay, 2460) => 16,
-            (vi::Service::Relay, 0 | 1 | 3) => 12,
-            (vi::Service::Relay, 2) => 8,
-            _ => 0,
-        };
+        let n = wire::display_size(service, cmd);
         let input = call.input(0, vi::MAX_PARCEL_SIZE)?;
         let room = call.capacity(0, vi::MAX_PARCEL_SIZE)?;
         let ns = (u128::from(call.counter) * 1_000_000_000 / u128::from(COUNTER_HZ))

@@ -17,6 +17,9 @@ impl<T> Handles<T> {
             capacity: if capacity == 0 { 1024 } else { capacity },
         })
     }
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= usize::from(self.capacity)
+    }
     pub fn insert(&mut self, value: T) -> Option<u32> {
         let index = (0..self.capacity).find(|i| !self.entries.contains_key(i))?;
         let generation = self.next;

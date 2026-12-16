@@ -147,6 +147,7 @@ impl Process {
         }
         let mut buf = vec![0; size];
         self.memory.read(addr, &mut buf)?;
+        self.memory.reserve_output(addr, size)?;
         let reply = self.services.route(
             &mut self.objects,
             &mut self.memory,

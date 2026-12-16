@@ -454,6 +454,23 @@ impl<H: Host> Applet<H> {
         }
     }
 
+    /// Some(false) returns a child service. Some(true) returns a readable event.
+    /// The kernel reserves the destination before a request can remove an
+    /// item from the user channel or allocate a service.
+    pub fn returned_object(&self, id: Service, cmd: u32) -> Option<bool> {
+        if id == ROOT && cmd == 0 {
+            return Some(false);
+        }
+        match self.objects.get(&id)? {
+            Object::Proxy(_) if matches!(cmd, 0..=3 | 20) => Some(false),
+            Object::Storage(_) if cmd == 0 => Some(false),
+            Object::Functions(_) if cmd == 1 => Some(false),
+            Object::Common(_) if matches!(cmd, 0 | 61) => Some(true),
+            Object::Controller(..) if matches!(cmd, 9 | 91) => Some(true),
+            Object::Functions(_) if matches!(cmd, 130 | 140 | 150 | 160) => Some(true),
+            _ => None,
+        }
+    }
     /// Do not advertise source stubs as working services to a live guest.
     /// The reference dispatcher below also preserves the source responses
     /// for comparison when the backing services are implemented.

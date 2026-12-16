@@ -3,6 +3,7 @@
 mod application;
 mod sound;
 mod video;
+mod wire;
 use crate::{
     Error, HID_SIZE, Result,
     handles::{CURRENT_PROCESS, Handles},
@@ -147,7 +148,7 @@ impl Call<'_> {
         self.memory.read(adr, &mut b)?;
         Ok(Some(b))
     }
-    fn capacity(&self, index: usize, limit: usize) -> Result<usize> {
+    fn capacity(&mut self, index: usize, limit: usize) -> Result<usize> {
         let Some((addr, len)) = self.req.descriptors.output_buffer(index) else {
             return Ok(0);
         };
@@ -155,7 +156,7 @@ impl Call<'_> {
             return Ok(0);
         }
         let n = usize::try_from(len).map_err(|_| Error::Ipc)?.min(limit);
-        self.memory.check(addr, n, Permissions::ReadWrite)?;
+        self.memory.reserve_output(addr, n)?;
         Ok(n)
     }
     fn put(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
@@ -281,8 +282,17 @@ impl Services {
             Service::Hid => match cmd {
                 0 => Answer::child(Service::HidResource),
                 100 => {
-                    self.style = call.scalar()?;
-                    Answer::default()
+                    let style = call.scalar()?;
+                    if style & !ryubing_hid::IMPLEMENTED_STYLE_MASK != 0 {
+                        // Services/Hid/ResultCode.cs, InvalidNpadDeviceType.
+                        Answer {
+                            code: (122 << 9) | 202,
+                            ..Answer::default()
+                        }
+                    } else {
+                        self.style = style;
+                        Answer::default()
+                    }
                 }
                 101 => Answer::value(self.style.to_le_bytes()),
                 102 => {
@@ -334,7 +344,8 @@ impl Services {
     ) -> Result<Vec<u8>> {
         let endpoint = objects.get(handle).cloned().ok_or(Error::Ipc)?;
         let is_domain = matches!(endpoint, Object::Domain(_));
-        let req = Request::decode(input, tls, is_domain).map_err(|_| Error::Ipc)?;
+        let initial = Request::decode(input, tls, is_domain).map_err(|_| Error::Ipc)?;
+        let (req, cmd, origin) = self.prepare_request(initial, &endpoint, objects, input, tls)?;
         if matches!(req.kind, RequestKind::CloseSession | RequestKind::TipcClose) {
             drop(endpoint);
             self.close(objects, handle);
@@ -345,8 +356,6 @@ impl Services {
                 return Err(Error::Ipc);
             };
             let id = req.domain.as_ref().ok_or(Error::Ipc)?.object_id;
-            let service = d.borrow_mut().services.remove(&id).ok_or(Error::Ipc)?;
-            self.dispose(objects, service);
             let reply = Reply {
                 token: req.token,
                 domain: true,
@@ -357,9 +366,11 @@ impl Services {
             if reply.len() > input.len() {
                 return Err(Error::Ipc);
             }
+            let removed = d.borrow_mut().services.remove(&id).ok_or(Error::Ipc)?;
+            self.dispose(objects, removed);
             return Ok(reply);
         }
-        let cmd = req.command_id.ok_or(Error::Ipc)?;
+        let mut convert = None;
         let mut call = Call {
             req: &req,
             cmd,
@@ -372,8 +383,7 @@ impl Services {
                     let Object::Channel(s) = endpoint else {
                         return Err(Error::Ipc);
                     };
-                    *objects.get_mut(handle).ok_or(Error::Ipc)? =
-                        Object::Domain(Rc::new(RefCell::new(Domain::open(s))));
+                    convert = Some(s);
                     Answer::value(1u32.to_le_bytes())
                 }
                 1 => {
@@ -396,21 +406,7 @@ impl Services {
                 _ => return Err(Error::Service("session control", cmd)),
             }
         } else if matches!(req.kind, RequestKind::Command | RequestKind::Tipc) {
-            let service = match &endpoint {
-                Object::Channel(s) => *s,
-                Object::Domain(d) => {
-                    let domain = req.domain.as_ref().ok_or(Error::Ipc)?;
-                    if !domain.objects.is_empty() {
-                        return Err(Error::Service("IPC input objects", cmd));
-                    }
-                    d.borrow()
-                        .services
-                        .get(&domain.object_id)
-                        .copied()
-                        .ok_or(Error::Ipc)?
-                }
-                _ => return Err(Error::Ipc),
-            };
+            let service = origin.ok_or(Error::Ipc)?;
             self.dispatch(service, &mut call, objects)?
         } else {
             return Err(Error::Ipc);
@@ -428,12 +424,24 @@ impl Services {
             if let (Object::Domain(d), Object::Channel(service), true) =
                 (&endpoint, &object, reply.domain)
             {
-                let id = d.borrow_mut().add(*service)?;
+                let created = d.borrow_mut().add(*service);
+                let id = match created {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.dispose(objects, *service);
+                        return Err(e);
+                    }
+                };
                 reply.objects.push(id);
                 inserted_domain = Some((Rc::clone(d), id, *service));
             } else {
                 let copy = matches!(object, Object::HidMemory | Object::Signal(_));
-                let id = objects.insert(object).ok_or(Error::Resource)?;
+                let Some(id) = objects.insert(object.clone()) else {
+                    if let Object::Channel(service) = object {
+                        self.dispose(objects, service);
+                    }
+                    return Err(Error::Resource);
+                };
                 inserted = Some(id);
                 let mut handles = Wire::default();
                 if copy {
@@ -458,7 +466,13 @@ impl Services {
             reply.encode(tls)
         };
         match wire {
-            Ok(v) if v.len() <= input.len() => Ok(v),
+            Ok(v) if v.len() <= input.len() => {
+                if let Some(root) = convert {
+                    *objects.get_mut(handle).ok_or(Error::Ipc)? =
+                        Object::Domain(Rc::new(RefCell::new(Domain::open(root))));
+                }
+                Ok(v)
+            }
             _ => {
                 if let Some(id) = inserted {
                     self.close(objects, id);
@@ -522,6 +536,7 @@ mod tests {
             h,
             Command {
                 domain: target(1),
+                data: crate::PROCESS_ID.to_le_bytes().to_vec(),
                 ..Default::default()
             },
             0,

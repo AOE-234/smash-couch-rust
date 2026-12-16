@@ -383,6 +383,28 @@ impl AddressSpace {
         self.put(base + offset as u64, data, true)
     }
 
+    /// Reserve writable pages without changing their contents. A later
+    /// service reply cannot run out of page budget after a handle is issued.
+    pub(crate) fn reserve_output(&mut self, addr: u64, len: usize) -> Result<()> {
+        self.check(addr, len, Permissions::ReadWrite)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let first = addr & !(PAGE - 1);
+        let last = (addr + len as u64 - 1) & !(PAGE - 1);
+        let pages = || (first..=last).step_by(PAGE as usize);
+        let n = pages().filter(|p| !self.pages.contains_key(p)).count();
+        if n > MAX_WRITTEN - self.pages.len() {
+            return Err(Fault::Capacity);
+        }
+        self.pages.try_reserve(n).map_err(|_| Fault::Capacity)?;
+        for page in pages() {
+            self.pages
+                .entry(page)
+                .or_insert_with(|| Box::new([0; PAGE as usize]));
+        }
+        Ok(())
+    }
     fn put(&mut self, addr: u64, src: &[u8], kernel: bool) -> Result<()> {
         self.check(
             addr,
