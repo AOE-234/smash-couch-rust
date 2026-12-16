@@ -173,6 +173,14 @@ impl Desktop {
     pub fn title(&self, title: &str) {
         self.window.setTitle(&text(title));
     }
+    pub fn can_draw(&self) -> bool {
+        self.window.isVisible()
+            && !self.window.isMiniaturized()
+            && self
+                .window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+    }
     pub fn is_front(&self) -> bool {
         self.app.isActive() && self.window.isKeyWindow()
     }

@@ -46,9 +46,13 @@ impl Screen {
             previous,
         })
     }
-    pub(super) fn ready(&mut self, program: &mut Process) -> Result<bool> {
+    pub(super) fn ready(&mut self, program: &mut Process, visible: bool) -> Result<bool> {
         for (ticket, ns) in self.feedback.try_iter() {
             program.record_presentation(ticket, ns);
+        }
+        if !visible {
+            self.renderer.suspend();
+            return Ok(false);
         }
         Ok(self.renderer.ready()?)
     }
@@ -89,8 +93,8 @@ impl Screen {
             crop.top = input.crop.top as u32;
             crop.bottom = input.crop.bottom as u32;
         }
-        // A drawable can be unavailable while macOS changes displays or
-        // moves the window. Drop this frame and keep the guest alive.
+        // Only an actual presentation callback can stamp this frame as shown.
+        // A skipped frame has no receipt, even if its texture was staged.
         let origin = self.origin;
         let tx = self.sender.clone();
         let id = input.ticket;

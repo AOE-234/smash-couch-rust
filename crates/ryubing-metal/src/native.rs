@@ -2,11 +2,18 @@
 //! Window, Pipeline and Blit.metal. No host graphics backend is substituted.
 use crate::{Crop, Error, Frame, Result};
 use block2::RcBlock;
-use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained, runtime::ProtocolObject,
+};
 use objc2_core_foundation::CGSize;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSRunLoop, NSString};
 use objc2_metal::*;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{
+    CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalDrawable,
+    CAMetalLayer,
+};
+use std::cell::RefCell;
 use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
 
 type Object<T> = Retained<ProtocolObject<T>>;
@@ -132,13 +139,52 @@ impl Device {
             .map_err(|_| Error::Shader)
     }
 }
-pub struct Renderer {
+struct Picture {
+    source: Object<dyn MTLTexture>,
+    size: [u32; 2],
+    crop: Crop,
+    report: Box<dyn Fn(f64) + Send + Sync>,
+}
+
+struct Commands {
     device: Device,
-    layer: Retained<CAMetalLayer>,
     pipeline: Object<dyn MTLRenderPipelineState>,
     in_flight: VecDeque<(Command, Object<dyn MTLTexture>)>,
     spare: Vec<Object<dyn MTLTexture>>,
-    _main: MainThreadMarker,
+    pending: Option<Picture>,
+    failure: Option<Error>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind=MainThreadOnly]
+    #[name="CouchMetalPresentation"]
+    #[ivars=RefCell<Commands>]
+    struct Presentation;
+
+    unsafe impl NSObjectProtocol for Presentation {}
+    // SAFETY: The only display link for this delegate is registered on
+    // the main run loop. Its callback is never moved to another thread.
+    unsafe impl CAMetalDisplayLinkDelegate for Presentation {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn draw_update(&self, link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
+            let Ok(mut commands) = self.ivars().try_borrow_mut() else { return };
+            let Some(picture) = commands.pending.take() else { return };
+            link.setPaused(true);
+            // Commit and present now, using exactly this callback's drawable.
+            // No drawable is requested or retained while the guest runs.
+            if let Err(failure) = commands.submit(update.drawable(), picture) {
+                commands.failure = Some(failure);
+            }
+        }
+    }
+);
+
+pub struct Renderer {
+    layer: Retained<CAMetalLayer>,
+    link: Retained<CAMetalDisplayLink>,
+    presenter: Retained<Presentation>,
+    closed: bool,
 }
 impl Renderer {
     pub fn open(main: MainThreadMarker, size: [u32; 2]) -> Result<Self> {
@@ -148,18 +194,34 @@ impl Renderer {
         layer.setDevice(Some(&device.native));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
-        layer.setAllowsNextDrawableTimeout(true);
         layer.setMaximumDrawableCount(BUFFERED_FRAMES);
         layer.setDisplaySyncEnabled(true);
-        let r = Self {
+        let object = Presentation::alloc(main).set_ivars(RefCell::new(Commands {
             device,
-            layer,
             pipeline,
             in_flight: VecDeque::with_capacity(BUFFERED_FRAMES),
             spare: Vec::with_capacity(BUFFERED_FRAMES),
-            _main: main,
+            pending: None,
+            failure: None,
+        }));
+        // SAFETY: The superclass is NSObject, initialized once on main.
+        let presenter: Retained<Presentation> = unsafe { msg_send![super(object), init] };
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &layer);
+        link.setPaused(true);
+        link.setDelegate(Some(ProtocolObject::from_ref(&*presenter)));
+        let r = Self {
+            layer,
+            link,
+            presenter,
+            closed: false,
         };
         r.resize(size)?;
+        // SAFETY: All link and delegate use is confined to this main run
+        // loop. The renderer keeps the weak delegate alive until invalidate.
+        unsafe {
+            r.link
+                .addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSDefaultRunLoopMode)
+        };
         Ok(r)
     }
     pub fn layer(&self) -> &CAMetalLayer {
@@ -176,6 +238,79 @@ impl Renderer {
     pub fn vsync(&self, enabled: bool) {
         self.layer.setDisplaySyncEnabled(enabled)
     }
+    pub fn ready(&mut self) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
+        let mut state = self
+            .presenter
+            .ivars()
+            .try_borrow_mut()
+            .map_err(|_| Error::Command)?;
+        if let Some(e) = state.failure.take() {
+            return Err(e);
+        }
+        state.retire(false)?;
+        Ok(state.pending.is_none() && state.in_flight.len() < BUFFERED_FRAMES)
+    }
+    pub fn media_time() -> f64 {
+        objc2_quartz_core::CACurrentMediaTime()
+    }
+    /// An occluded window must not keep an old picture for redisplay.
+    pub fn suspend(&mut self) {
+        self.link.setPaused(true);
+        if let Ok(mut state) = self.presenter.ivars().try_borrow_mut()
+            && let Some(frame) = state.pending.take()
+        {
+            state.spare.push(frame.source);
+        }
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        if !self.closed {
+            self.closed = true;
+            self.suspend();
+            self.link.invalidate();
+            self.link.setDelegate(None);
+        }
+        let mut state = self
+            .presenter
+            .ivars()
+            .try_borrow_mut()
+            .map_err(|_| Error::Command)?;
+        state.retire(true)?;
+        state.failure.take().map_or(Ok(()), Err)
+    }
+    /// Stage one image. The main-thread display link presents it when a
+    /// drawable becomes available. The guest never waits for a drawable.
+    pub fn present(
+        &mut self,
+        image: &Frame<'_>,
+        crop: Crop,
+        report: impl Fn(f64) + Send + Sync + 'static,
+    ) -> Result<()> {
+        if !self.ready()? {
+            return Err(Error::Drawable);
+        }
+        {
+            let mut state = self
+                .presenter
+                .ivars()
+                .try_borrow_mut()
+                .map_err(|_| Error::Command)?;
+            let reuse = state.spare.pop();
+            let source = state.device.upload(image, reuse)?;
+            state.pending = Some(Picture {
+                source,
+                size: image.dimensions(),
+                crop,
+                report: Box::new(report),
+            });
+        }
+        self.link.setPaused(false);
+        Ok(())
+    }
+}
+impl Commands {
     fn retire(&mut self, wait: bool) -> Result<()> {
         while let Some((front, _)) = self.in_flight.front() {
             if wait {
@@ -195,33 +330,16 @@ impl Renderer {
         }
         Ok(())
     }
-    pub fn ready(&mut self) -> Result<bool> {
-        self.retire(false)?;
-        Ok(self.in_flight.len() < BUFFERED_FRAMES)
-    }
-    /// Metal drawable timestamps use the Core Animation media clock.
-    pub fn media_time() -> f64 {
-        objc2_quartz_core::CACurrentMediaTime()
-    }
-    pub fn finish(&mut self) -> Result<()> {
-        self.retire(true)
-    }
-    /// Schedule the supplied image for presentation. Commit is not evidence
-    /// of a physical display refresh. The caller must separately verify it.
-    pub fn present(
-        &mut self,
-        image: &Frame<'_>,
-        crop: Crop,
-        report: impl Fn(f64) + Send + Sync + 'static,
-    ) -> Result<()> {
-        if !self.ready()? {
-            return Err(Error::Drawable);
-        }
-        let drawable = self.layer.nextDrawable().ok_or(Error::Drawable)?;
-        let source = self.device.upload(image, self.spare.pop())?;
+    fn submit(&mut self, drawable: Object<dyn CAMetalDrawable>, picture: Picture) -> Result<()> {
+        let Picture {
+            source,
+            size,
+            crop,
+            report,
+        } = picture;
         let destination = drawable.texture();
         let dst = [destination.width() as u32, destination.height() as u32];
-        let plan = crop.plan(image.dimensions(), dst)?;
+        let plan = crop.plan(size, dst)?;
         let pass = MTLRenderPassDescriptor::new();
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         color.setTexture(Some(&destination));
@@ -270,8 +388,8 @@ impl Renderer {
         unsafe {
             target.addPresentedHandler(RcBlock::as_ptr(&receipt));
         }
-        command.presentDrawable(target);
         command.commit();
+        target.present();
         self.in_flight.push_back((command, source));
         Ok(())
     }

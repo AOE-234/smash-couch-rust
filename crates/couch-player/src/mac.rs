@@ -72,16 +72,13 @@ pub fn run(launch: Launch) -> Result<()> {
             } else {
                 sound = None;
             }
+            let visible = window.can_draw();
             let ready = if let Some(output) = screen.as_mut() {
-                output.ready(&mut player.process)?
+                output.ready(&mut player.process, visible)?
             } else {
-                true
+                visible
             };
-            if ready
-                && window.window.isVisible()
-                && !window.window.isMiniaturized()
-                && let Some(picture) = player.process.picture()?
-            {
+            if ready && let Some(picture) = player.process.picture()? {
                 if screen.is_none() {
                     screen = Some(screen::Screen::open(&window, player.start)?);
                 }
