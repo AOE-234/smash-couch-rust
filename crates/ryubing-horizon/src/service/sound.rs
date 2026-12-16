@@ -39,6 +39,50 @@ fn device_name() -> [u8; NAME_LEN] {
     field[..name.len()].copy_from_slice(name);
     field
 }
+/// Map-alias buffers are A/B descriptors. Auto-select buffers supply a
+/// matching X/C pointer descriptor as well, with one of the addresses null.
+fn layout(d: &ryubing_ipc::Descriptors) -> AudioResult<audio::BufferLayout> {
+    use audio::BufferLayout as Layout;
+    use audio::BufferMode as Mode;
+    let bad = ResultCode::InvalidUpdateInfo;
+    if !d.exchange.is_empty()
+        || d.send.len() > 1
+        || d.receive.len() > 1
+        || d.send
+            .iter()
+            .chain(&d.receive)
+            .any(|b| b.mode != ryubing_ipc::BufferMode::Normal)
+    {
+        return Err(bad);
+    }
+    let pointers = d.receive_list.entries();
+    let auto = !d.statics.is_empty() || !pointers.is_empty();
+    if auto
+        && (d.statics.len() != d.send.len()
+            || pointers.len() != d.receive.len()
+            || d.statics
+                .iter()
+                .zip(&d.send)
+                .any(|(x, a)| x.address != 0 && a.address != 0)
+            || pointers
+                .iter()
+                .zip(&d.receive)
+                .any(|(c, b)| c.address != 0 && b.address != 0))
+    {
+        return Err(bad);
+    }
+    let mode = if auto {
+        Mode::AutoSelect
+    } else {
+        Mode::MapAlias
+    };
+    Ok(match (d.send.is_empty(), d.receive.is_empty()) {
+        (true, true) => Layout::None,
+        (false, true) => Layout::In(mode),
+        (true, false) => Layout::Out(mode),
+        (false, false) => Layout::InAndOut(mode),
+    })
+}
 impl Services {
     pub(super) fn sound(&mut self, service: Service, call: &mut Call<'_>) -> Result<Answer> {
         if self.sound.is_none() {
@@ -59,6 +103,7 @@ impl Services {
 fn audio_manager(manager: &mut audio::Manager, call: &mut Call<'_>) -> AudioResult<Answer> {
     use ResultCode::{InvalidAddressInfo as Address, InvalidUpdateInfo as Bad};
     use audio::manager_command::*;
+    audio::check_manager_layout(call.cmd, layout(&call.req.descriptors)?)?;
     let room = call.capacity(0, NAME_LEN).map_err(|_| Address)?;
     match call.cmd {
         LIST_AUDIO_OUTS | LIST_AUDIO_OUTS_AUTO => {
@@ -109,6 +154,7 @@ fn audio_port(
 ) -> AudioResult<Answer> {
     use ResultCode::{InvalidAddressInfo as Address, InvalidUpdateInfo as Bad};
     use audio::command::*;
+    audio::check_session_layout(call.cmd, layout(&call.req.descriptors)?)?;
     let tag = || call.fixed::<8>().map(u64::from_le_bytes).map_err(|_| Bad);
     let out = match call.cmd {
         GET_AUDIO_OUT_STATE => Answer::value((manager.session(id)?.state() as u32).to_le_bytes()),
@@ -153,15 +199,19 @@ fn audio_port(
             Answer::signal(Signal::Audio(manager.session(id)?.register_buffer_event()))
         }
         GET_RELEASED_AUDIO_OUT_BUFFERS | GET_RELEASED_AUDIO_OUT_BUFFERS_AUTO => {
+            let (_, length) = call.req.descriptors.output_buffer(0).ok_or(Bad)?;
+            if !length.is_multiple_of(8) {
+                return Err(Bad);
+            }
             let n = call
                 .capacity(0, audio::AUDIO_DEVICE_BUFFER_COUNT_MAX * 8)
                 .map_err(|_| Address)?;
-            if !n.is_multiple_of(8) {
-                return Err(Bad);
-            }
             let mut buf = vec![0; n];
             let used = manager.session_mut(id)?.get_released_buffers_le(&mut buf)?;
-            call.put(0, &buf).map_err(|_| Address)?;
+            // The ABI clears the first slot on an empty result and leaves
+            // every later slot untouched. Only commit those defined bytes.
+            let written = (used as usize).max(1) * 8;
+            call.put(0, &buf[..written.min(n)]).map_err(|_| Address)?;
             Answer::value(used.to_le_bytes())
         }
         CONTAINS_AUDIO_OUT_BUFFER => {
@@ -197,7 +247,66 @@ impl Process {
             out.fill(0);
             return Ok(0);
         };
-        a.pull_stereo(out)
-            .map_err(|_| Error::Service("audio output", 0))
+        let count = a
+            .pull_stereo(out)
+            .map_err(|_| Error::Service("audio output", 0))?;
+        self.poll_waits();
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{PAGE, State};
+    use ryubing_ipc::{BufferDescriptor, Command, Descriptors};
+
+    #[test]
+    fn released_audio_does_not_clear_unwritten_guest_slots() {
+        let mut m = driver().unwrap();
+        let id = m
+            .open_audio_out("", AudioInputConfiguration::default())
+            .unwrap()
+            .id;
+        let mut mem = AddressSpace::new();
+        mem.map(PAGE, PAGE, State::Heap, Permissions::ReadWrite)
+            .unwrap();
+        for size in [32, 8 * audio::AUDIO_DEVICE_BUFFER_COUNT_MAX as u64 + 1] {
+            mem.write(PAGE, &[0xab; 32]).unwrap();
+            let cmd = audio::command::GET_RELEASED_AUDIO_OUT_BUFFERS;
+            let request = Command {
+                command_id: cmd,
+                descriptors: Descriptors {
+                    receive: vec![BufferDescriptor {
+                        address: PAGE,
+                        size,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = [0; 128];
+            request.write(&mut buf, 0).unwrap();
+            let req = Request::decode(&buf, 0, false).unwrap();
+            let result = audio_port(
+                &mut m,
+                id,
+                &mut Call {
+                    req: &req,
+                    memory: &mut mem,
+                    counter: 0,
+                    cmd,
+                },
+            );
+            if size == 32 {
+                assert_eq!(result.unwrap().data, 0u32.to_le_bytes());
+                assert_eq!(mem.bytes::<8>(PAGE).unwrap(), [0; 8]);
+            } else {
+                assert_eq!(result.err(), Some(ResultCode::InvalidUpdateInfo));
+                assert_eq!(mem.bytes::<8>(PAGE).unwrap(), [0xab; 8]);
+            }
+            assert_eq!(mem.bytes::<24>(PAGE + 8).unwrap(), [0xab; 24]);
+        }
     }
 }

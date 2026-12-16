@@ -816,7 +816,6 @@ pub struct OpenedAudioOut {
 pub struct Manager {
     driver: DriverConfig,
     sessions: [Option<Session>; AUDIO_OUT_SESSION_COUNT_MAX],
-    events: [BufferEvent; AUDIO_OUT_SESSION_COUNT_MAX],
     generations: [u64; AUDIO_OUT_SESSION_COUNT_MAX],
     free: Vec<usize>,
     selected: Option<SessionId>,
@@ -828,7 +827,6 @@ impl Manager {
         Ok(Self {
             driver,
             sessions: std::array::from_fn(|_| None),
-            events: std::array::from_fn(|_| BufferEvent::new()),
             generations: [0; AUDIO_OUT_SESSION_COUNT_MAX],
             free: (0..AUDIO_OUT_SESSION_COUNT_MAX).rev().collect(),
             selected: None,
@@ -847,13 +845,14 @@ impl Manager {
         input: AudioInputConfiguration,
     ) -> AudioResult<OpenedAudioOut> {
         let &slot = self.free.last().ok_or(ResultCode::OperationFailed)?;
-        self.events[slot].clear();
         let config = validate_configuration(name, input)?;
         let generation = self.generations[slot]
             .checked_add(1)
             .ok_or(ResultCode::OperationFailed)?;
         let id = SessionId { slot, generation };
-        let session = Session::new(slot, config, self.driver, self.events[slot].clone());
+        // Readable handles can outlive a closed session. A recycled slot must
+        // have its own event even when the previous handle is still waiting.
+        let session = Session::new(slot, config, self.driver, BufferEvent::new());
         self.free.pop();
         self.generations[slot] = generation;
         self.sessions[slot] = Some(session);
@@ -1201,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn allocation_selection_close_and_signal_reuse() {
+    fn allocation_selection_and_independent_signal_generations() {
         let mut m = manager();
         let ids: Vec<_> = (0..12).map(|_| open(&mut m)).collect();
         assert_eq!(ids[11].index(), 11);
@@ -1218,10 +1217,20 @@ mod tests {
         let mut silence = [9; 2];
         assert_eq!(m.pull_stereo(&mut silence), Ok(0));
         assert_eq!(silence, [0, 0]);
+        assert!(
+            m.open_audio_out("missing", AudioInputConfiguration::default())
+                .is_err()
+        );
+        assert!(event.is_signaled());
         let new = open(&mut m);
         assert_eq!(new.index(), 3);
         assert_ne!(old, new);
-        assert!(!event.is_signaled());
+        let current = m.session(new).unwrap().register_buffer_event();
+        assert!(!current.is_signaled());
+        assert!(event.clear());
+        current.signal();
+        assert!(!event.clear());
+        assert!(current.is_signaled());
         assert!(m.session(old).is_err());
         assert!(m.close(old).is_err());
         assert_eq!(m.active_session_count(), 12);
