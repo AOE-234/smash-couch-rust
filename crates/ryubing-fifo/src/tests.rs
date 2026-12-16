@@ -1,4 +1,4 @@
-// Deferred tests. These are not executed during delivery.
+// Synthetic command streams exercise the processor without a graphics device.
 
 use crate::*;
 

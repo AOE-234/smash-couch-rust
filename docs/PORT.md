@@ -1,42 +1,39 @@
-# What has been rewritten
+# What’s been rewritten
 
-The new Mac app, the emulator and the graphics backend are all part of this project. The code follows the original Ryubing and Metal implementations. No other emulator is bundled or launched. There is still substantial work between this source preview and a playable game.
+[Player guide](../README.md) · [Build](BUILD.md) · [Test coverage](CHECKS.md)
 
-## Follow a controller through the app
+This is a direct Rust port of the Smash Couch app, Ryubing emulator and Apple Metal backend. No other emulator is bundled or launched. The implementation is partial. A working retail game still needs substantial work across all three parts.
 
-1. [The Mac adapter](../crates/couch-mac/src/) reads Apple Game Controller devices and handles the optional Joy-Con 2 Bluetooth connection.
-2. [The lobby](../crates/couch-input/src/) maps physical buttons, assigns seats, tracks pairs and prepares an eight-player message.
-3. [The session code](../crates/couch-session/src/) authenticates the message, checks its age, manages the player process and protects the settings used before launch.
-4. [The player](../crates/couch-player/src/) applies the 59.0.0 controller layout. [The input service](../crates/ryubing-hid/src/) writes the Switch controller history used by a running guest.
+## From a controller to a program
+
+1. [The Mac adapter](../crates/couch-mac/src/) receives Apple Game Controller input and manages the optional direct Switch 2 Bluetooth search.
+2. [The lobby](../crates/couch-input/src/) assigns up to eight places, pairs Joy-Con 2 halves and tracks held and released buttons. [The Mac window](../crates/couch-window/src/form.rs) updates changed controls and keeps keyboard focus on enabled actions.
+3. [The session](../crates/couch-session/src/) checks player messages, manages the child process and protects the previous settings. [The player](../crates/couch-player/src/controls.rs) applies the 59.0.0 layout.
+4. [The input service](../crates/ryubing-hid/src/) writes the controller history that a guest program reads. [Check player](../crates/couch-player/src/check.rs) runs a fixed ARM64 program with invented inputs and sound. It skips the live connection, game setup and save store.
 
 ## Source map
 
-| Part | Code in this repository | What still needs work |
+| Area | What is in the port | Main limits |
 | --- | --- | --- |
-| First use and the Mac window | [Lobby](../crates/smash-couch/src/), [window and file picker](../crates/couch-window/src/), [private setup](../crates/couch-setup/), [packaging](../crates/couch-package/) | Finder startup, accessibility, permissions and recovery still need a live trial. |
-| Program files | [Executable and package reader](../crates/ryubing-loader/src/) | The reader handles standalone programs and some base game archives. It can check a program directory, load code and read program data in small pieces. Retail startup, patches, compressed archive sections and personalized tickets remain unavailable. |
-| CPU | [AArch64 interpreter](../crates/ryubing-cpu/), [ordered and vector memory operations](../crates/ryubing-cpu-transfers/src/), [vector operations](../crates/ryubing-cpu-vector/src/) | The supported instruction set is partial. There is no JIT or AArch32 execution. |
-| Guest operating system | [Horizon kernel](../crates/ryubing-horizon/src/), [message formats](../crates/ryubing-ipc/src/), [application services](../crates/ryubing-applet/src/) | The scheduler is cooperative. Filesystem, account, installation and many other services are incomplete or absent. |
-| Sound | [Decoder and mixer](../crates/ryubing-audio/), [output sessions](../crates/ryubing-audio-out/src/), [Mac output](../crates/ryubing-audio-mac/src/) | The basic audio output path and mixer exist. The complete guest audio renderer and device behavior remain unverified. |
-| GPU requests | [Driver](../crates/ryubing-nvdrv/src/), [GPU address translation](../crates/ryubing-nvmap/src/), [command processor](../crates/ryubing-fifo/), [memory copies](../crates/ryubing-dma/src/) | Device operations, scheduling, waits, syncpoints, compute and drawing cover only a subset. |
-| Display | [Window service](../crates/ryubing-display/src/), [frame queue](../crates/ryubing-surface/src/), [texture layouts](../crates/ryubing-texture/), [Metal](../crates/ryubing-metal/src/), [Metal resource rules](../crates/ryubing-metal-state/) | The display path targets a single layer. Complex drawing, complete shader translation, resource reuse and on-device verification remain open. |
+| First use | [Launcher](../crates/smash-couch/src/), [private setup](../crates/couch-setup/), [app builder](../crates/couch-package/) | Finder startup, accessibility, permissions and recovery need a live trial. |
+| Program files | [Loader](../crates/ryubing-loader/src/), [base archive reader](../crates/ryubing-loader/src/archive/) and [game labels](../crates/ryubing-loader/src/archive/control.rs) | Incomplete retail startup. Patches, compressed archive sections, multiple titles and personalized tickets are outside the supported path. |
+| CPU | [AArch64 interpreter](../crates/ryubing-cpu/), [memory transfers](../crates/ryubing-cpu-transfers/src/), [vectors](../crates/ryubing-cpu-vector/src/), [floating point](../crates/ryubing-cpu-float/src/), [conversion](../crates/ryubing-cpu-convert/src/), [hash and CRC operations](../crates/ryubing-cpu-hash/src/) | Selected instructions only. No AArch32 or dynamic compiler. |
+| System services | [Horizon](../crates/ryubing-horizon/src/), [memory](../crates/ryubing-horizon/src/memory.rs), [messages](../crates/ryubing-ipc/src/), [applications](../crates/ryubing-applet/src/), [accounts](../crates/ryubing-accounts/), [time](../crates/ryubing-clock/) and [files](../crates/ryubing-fs/) | Cooperative scheduling and a 512 MiB process budget. Shared memory, extra thread stacks and partial reservations are implemented. Many system and installation services are missing. |
+| Sound | [Guest sound requests](../crates/ryubing-horizon/src/service/renderer.rs), [audio configuration](../crates/ryubing-audio-config/), [voice renderer](../crates/ryubing-audio-renderer/src/), [mixer](../crates/ryubing-audio/), [output queue](../crates/ryubing-audio-out/src/), [Mac output](../crates/ryubing-audio-mac/src/) | A limited automatic stereo path with PCM and GC-ADPCM. More mixing, effects, device behavior and real playback need work. |
+| GPU requests | [Driver](../crates/ryubing-nvdrv/src/), [address translation](../crates/ryubing-nvmap/src/), [command processor](../crates/ryubing-fifo/), [copies](../crates/ryubing-dma/src/) and [synchronization](../crates/ryubing-sync/) | A subset of driver commands and waits. General compute remains open. |
+| Drawing | [Shaders](../crates/ryubing-shader-msl/src/), [triangle draws](../crates/ryubing-draw/src/), [blend and viewport state](../crates/ryubing-color/), [sampled textures](../crates/ryubing-sampled/) | Straight-line shader programs, selected float operations, stage constants, one 2D texture and one color target. No general game renderer. |
+| Display | [Window requests](../crates/ryubing-display/src/), [frame queue](../crates/ryubing-surface/src/), [layout conversion](../crates/ryubing-texture/), [Metal backend](../crates/ryubing-metal/src/) and [resource rules](../crates/ryubing-metal-state/) | One layer. Native shader compilation, device behavior, displayed frames and gameplay remain unverified. |
 
-The Metal renderer uses Rust bindings to Apple’s graphics frameworks and a small Metal shading language program for presenting an image. It has no Vulkan fallback. Native presentation still has to be observed on a Mac.
+## Game checks and private files
 
-## Where the original behavior comes from
+In the managed app, **Check game** inspects startup information for a single base game. When available, it reads the English title and version from control data. It doesn’t authenticate a publisher, install firmware or try to play a retail game. The loader checks the storage blocks it uses against their recorded hashes.
 
-The [59.0.0 build notes](https://github.com/AOE-234/metal-backend/tree/7db1e43c83dd2754fe6c9f8d760651cc9d4e9653/smash-couch/releases/59.0.0) describe the 58.9.2 launcher base, 59.0.0 changes and the exact Ryubing source reconstruction. The base uses the [58.4.0 file inventory](https://github.com/AOE-234/metal-backend/blob/7db1e43c83dd2754fe6c9f8d760651cc9d4e9653/smash-couch/releases/58.4.0/emulator/SOURCE-MANIFEST.json) followed by the [13-file change for 59.0.0](https://github.com/AOE-234/metal-backend/blob/7db1e43c83dd2754fe6c9f8d760651cc9d4e9653/smash-couch/releases/59.0.0/runtime-from-r21.patch). The earlier source lives in [Ryubing at the pinned revision](https://github.com/skybuleli/Ryubing/tree/eb6b0e9adca0c2f010fa6ac093c806c4db199283).
+The Rust profile lives at `~/Library/Application Support/Smash Couch/Lab/RustPreview1`. The game stays in its original location. The setup code keeps a private copy of the keys and imported firmware contents. The separate save store is under `Data/bis/user/save/Rust1` in that profile. A managed player receives an already-open game file. The standalone developer path has no live lobby connection.
 
-The loader and display code also refer to public descriptions of [NSO](https://www.switchbrew.org/wiki/NSO), [KIP1](https://switchbrew.org/wiki/KIP1), [NRO](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/nro.h), [XCI](https://www.switchbrew.org/wiki/XCI) and [display buffer layouts](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/nvidia/types.h). The Mac sound adapter uses Apple’s [audio queue interfaces](https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioQueueProgrammingGuide/AQPlayback/PlayingAudio.html).
+## Reference sources
 
-### Game files
+The [59.0.0 source recipe](https://github.com/AOE-234/metal-backend/tree/82c6fe94d66311b266107af5e06738f68d634396/smash-couch/runtime) starts with [Ryubing at its pinned revision](https://github.com/skybuleli/Ryubing/tree/eb6b0e9adca0c2f010fa6ac093c806c4db199283). It applies the changes through r21, then the [59.0.0 update and file inventory](https://github.com/AOE-234/metal-backend/tree/82c6fe94d66311b266107af5e06738f68d634396/smash-couch/releases/59.0.0). The verified reference tree has 5,201 files. The Rust port covers part of that code.
 
-The [archive reader](../crates/ryubing-loader/src/archive/) follows Ryubing’s program selection and the MIT-licensed [LibHac 0.19.0](https://www.nuget.org/packages/LibHac/0.19.0) it uses. The reference package has SHA-256 checksum 1431267861db5ff68216315b164f10c0edab4df162cedf5429bf8a143b76de19. No .NET software is needed to use the Rust reader.
+The archive reader follows Ryubing’s selection rules and [LibHac 0.19.0](https://www.nuget.org/packages/LibHac/0.19.0). Public format references include [NSO](https://www.switchbrew.org/wiki/NSO), [KIP1](https://switchbrew.org/wiki/KIP1), [NRO](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/nro.h), [XCI](https://www.switchbrew.org/wiki/XCI), [game labels](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/nacp.h) and [RomFS](https://github.com/switchbrew/libnx/blob/master/nx/source/runtime/devices/romfs_dev.c).
 
-**Check game** reads the startup information of one base application. A successful check means the player understood that information. It does not authenticate a publisher, install firmware or start a game. The full reader checks each block it uses against the checksums in the file. Tests use small, invented files and include damaged files, extra applications and a key mismatch.
-
-## What stays private
-
-The launcher stores the game location and private setup on the Mac. The player receives an already-open game file. Game names and paths stay out of its command line. The developer’s standalone program mode is separate from this managed session. It has no access to a lobby through that mode.
-
-See the [future trial checklist](CHECKS.md) for the difference between compiling an implementation and demonstrating it on hardware.
+The sound and display work also uses [libnx audio requests](https://github.com/switchbrew/libnx/blob/master/nx/source/services/audren.c), [display buffer layouts](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/nvidia/types.h), Apple’s [audio queue interfaces](https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioQueueProgrammingGuide/AQPlayback/PlayingAudio.html) and [Metal display link](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink).

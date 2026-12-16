@@ -35,4 +35,10 @@ fn example() -> ryubing_audio::Result<()> {
 
 ## Scope and validation
 
-No command interpreter, OS memory mapping, device threads, SIMD paths, separate UpsamplerHelper, or other renderer commands. A slice playlist replaces the guest buffer ring. Scalar operation order can differ from SIMD results. No runtime bit-equivalence claim. Deferred unit tests are in src/tests.rs. No tests have run yet.
+This crate processes audio samples. It uses a playlist and scalar arithmetic. Results can differ from a vectorized implementation. The [guest renderer](../ryubing-audio-renderer/), [output sessions](../ryubing-audio-out/) and [Mac output adapter](../ryubing-audio-mac/) handle separate parts of the sound path.
+
+Run the mixer checks from the workspace root.
+
+    cargo test --locked -p ryubing-audio --jobs 1 -- --test-threads=1
+
+The [system checks](../../docs/CHECKS.md) use samples in memory. Listening on a Mac is still a separate step.

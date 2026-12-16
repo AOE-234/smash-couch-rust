@@ -36,4 +36,8 @@ original layout conversions.
 No Metal calls, compression codecs, SIMD paths or inverse packed pixel
 helpers are included.
 
-The crate and its tests compile. The tests have yet to run.
+Run the layout checks from the workspace root.
+
+    cargo test --locked -p ryubing-texture --jobs 1 -- --test-threads=1
+
+See the [sampled texture reader](../ryubing-sampled/) for descriptor checks and the [test results](../../docs/CHECKS.md) for the current coverage.

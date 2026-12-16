@@ -34,4 +34,8 @@ The embedded [compatibility settings](assets/Defaults.json) are the public Smash
 
 ## Offline checks
 
-Use `cargo check -p couch-setup --all-targets -j1` to compile the crate and test targets. When testing is authorized, `cargo test -p couch-setup -j1` runs isolated cases with temporary, synthetic files. These cases cover recovery, linked paths, format checks and player integrity. They do not launch a player, inspect a personal profile or establish gameplay compatibility.
+Run the setup tests with disposable files from the workspace root.
+
+    cargo test --locked -p couch-setup --jobs 1 -- --test-threads=1
+
+The [packager](../../docs/BUILD.md) signs and inventories the helper. The [software checks](../../docs/CHECKS.md) include changes to that inventory and interrupted imports.

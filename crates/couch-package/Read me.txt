@@ -1,7 +1,24 @@
-Smash Couch Rust Preview
+Smash Couch for Mac
+Rust preview
 
-This early version cannot play a game yet. Keep the original Mac app for playing. The two versions use separate folders.
+This early copy can’t play a full game yet. Keep your original Smash Couch app and your saves. The two versions use separate folders.
 
-You can choose Try controllers without picking any files. Connect a controller with a cable or in your Mac’s Bluetooth settings. Come back to the window and press A or another front button to join.
+Try a controller
 
-This is a local development copy. It has not been notarized by Apple or tested for play. Keep your files private. Do not share games, keys, firmware or your personal setup folder.
+1. Choose Try controllers. No files are needed.
+2. Plug in your controller or choose Pairing help and select its name.
+3. Press A on Xbox or Switch, or the cross button on PlayStation. Let go.
+4. On your player card, choose Test. A dot means a button is down. A check mark stays when you release it. Choose Done to go back.
+
+Check the player
+
+Choose Home, then Check player. A short sample uses eight pretend controllers and checks sound in memory. It’s silent. You don’t need to connect anything.
+
+Optional setup
+
+Only use files from your own Switch. The game stays where you choose it. Keep your game, keys and system software private. Check game only looks at startup information for a retail game.
+
+This is a local review copy. Apple hasn’t notarized it. If your Mac blocks it, leave it closed.
+
+For the original Mac preview and instructions, visit
+https://github.com/AOE-234/metal-backend

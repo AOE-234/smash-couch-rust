@@ -66,16 +66,20 @@ the end of the address space are rejected.
 
 Aliases are handled through their underlying encodings.
 
-## Missing and intentionally restricted behavior
+## Additional instruction groups
 
-The interpreter supports ordered and exclusive memory operations, common
-SIMD loads and stores, register access for thread state and the system
-counter, and ordering barriers on a single serialized CPU. The guest
-scheduler clears exclusives on a context switch.
+The CPU also dispatches the following groups. Each group covers selected forms of the instructions.
 
-Missing features include AArch32, full floating point and SIMD arithmetic,
-crypto, CRC, LSE atomics, privileged registers, cache maintenance, general hints,
-prefetch operations, MMU, exception vectors, OS services or timing model.
+- [Ordered and exclusive loads and stores, SIMD transfers](../ryubing-cpu-transfers/) and [vector register operations](../ryubing-cpu-vector/)
+- [Packed integer instructions](../ryubing-cpu-packed/), [saturating operations](../ryubing-cpu-saturate/) and [narrowing](../ryubing-cpu-limits/)
+- [Floating point arithmetic](../ryubing-cpu-float/), [conversions](../ryubing-cpu-convert/) and [reciprocal estimates](../ryubing-cpu-inverse/)
+- [CRC, AES, SHA-1 and SHA-256 instructions](../ryubing-cpu-hash/)
+
+The [guest operating system](../ryubing-horizon/) supplies the clock, thread state, shared memory and system calls. Its scheduler clears exclusive reservations on a context switch. A small instruction cache covers read-only code pages.
+
+## Limits
+
+The interpreter runs one guest thread at a time. It lacks AArch32, full floating point and SIMD coverage, LSE atomics, privileged registers, a full memory management unit and a cycle-accurate timing model.
 
 Unsupported and reserved encodings return InvalidOpcode.
 
@@ -123,15 +127,12 @@ integer overflow. Wider intermediates preserve carry and high products.
 
 ## Validation
 
-Requires Rust 1.85 or newer.
+Run the single-threaded interpreter checks from the workspace root.
 
-    cargo fmt
-    cargo check --all-targets -j1
+    cargo test --locked -p ryubing-cpu --jobs 1 -- --test-threads=1
 
-Unit tests are included in src/tests.rs and remain deferred.
-
-The local compile check covers the library and test targets. Execution is pending.
+The [full workspace checks](../../docs/BUILD.md#run-the-software-checks) include the additional instruction groups and guest startup examples.
 
 ## License
 
-MIT. See LICENSE for the original copyright and permission notice.
+MIT. See the [original copyright and permission notice](LICENSE).

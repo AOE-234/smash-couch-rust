@@ -147,16 +147,11 @@ register ranges and bounding their own callbacks.
 
 ## Validation
 
-The unit tests are included for deferred execution.
+Run the command processor checks from the workspace root.
 
-Compile-check and formatting commands:
+    cargo test --locked -p ryubing-fifo --jobs 1 -- --test-threads=1
 
-```sh
-cargo fmt --all
-cargo check --all-targets -j1
-```
-
-The crate and its test sources compile on Apple Silicon. The tests have yet to run.
+The [workspace checks](../../docs/CHECKS.md) also pass a draw through guest memory, the command processor and a recording renderer.
 
 ## Source
 
