@@ -19,6 +19,7 @@
 //! Draws snapshot register state. Vertex memory is supplied by the caller.
 //! The reader must fill the entire requested slice before returning true.
 
+pub mod bindings;
 pub mod render;
 
 use ryubing_index::{IndexBuffer, Topology as IndexTopology, method};

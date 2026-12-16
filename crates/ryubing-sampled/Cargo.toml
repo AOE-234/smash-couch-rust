@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-sampled"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read Maxwell 2D textures and their sampling rules from checked descriptors."
+
+[dependencies]
+ryubing-texture = { path = "../ryubing-texture" }

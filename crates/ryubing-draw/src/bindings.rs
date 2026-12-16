@@ -1,0 +1,382 @@
+//! Guest constant buffers and descriptor tables from ThreedClassState,
+//! ConstantBufferUpdater, StateUpdater and Constants.TotalGpUniformBuffers.
+//! Uploads go straight to checked guest memory. Binding snapshots the base
+//! and size, not the upload cursor and never a pointer to a host allocation.
+
+use ryubing_dma::{Access, Error, GuestMemory, Result};
+
+pub use ryubing_sampled as sampled;
+
+/// Tightly packed, immutable pixels. No device sees a guest pointer or
+/// uninitialized row padding. This is rebuilt on each draw from live memory.
+pub struct Image {
+    pub(crate) description: sampled::Sampled,
+    pub(crate) pixels: Vec<u8>,
+}
+impl Image {
+    pub fn description(&self) -> sampled::Sampled {
+        self.description
+    }
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+const HEADER: u32 = 0x2380;
+const DATA: u32 = 0x2390;
+const BIND: u32 = 0x2410;
+const SAMPLER_INDEX: u32 = 0x1234;
+const SAMPLER_TABLE: u32 = 0x155c;
+const TEXTURE_TABLE: u32 = 0x1574;
+const TEXTURE_SLOT: u32 = 0x2608;
+const SLOTS: usize = 18;
+const MAX_BYTES: u32 = 65536;
+const LIMIT: u64 = 1 << 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+impl Stage {
+    fn index(self) -> usize {
+        match self {
+            Self::Vertex => 0,
+            Self::Fragment => 4,
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Buffer {
+    base: u64,
+    bytes: u32,
+}
+impl Buffer {
+    fn range(self, offset: u32, len: u32) -> Result<u64> {
+        if self.base & 3 != 0
+            || self.bytes == 0
+            || self.bytes > MAX_BYTES
+            || self
+                .base
+                .checked_add(u64::from(self.bytes))
+                .is_none_or(|end| end > LIMIT)
+        {
+            return Err(Error::Address);
+        }
+        if offset & 3 != 0 || offset.checked_add(len).is_none_or(|end| end > self.bytes) {
+            return Err(Error::Bounds);
+        }
+        Ok(self.base + u64::from(offset))
+    }
+}
+
+#[derive(Default)]
+pub struct Bindings {
+    control: [u32; 4],
+    data: [u32; 16],
+    stages: [u32; 5],
+    slots: [[Option<Buffer>; SLOTS]; 5],
+    textures: [u32; 3],
+    samplers: [u32; 3],
+    mode: u32,
+    texture_slot: u32,
+}
+fn address(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+fn bind_offset(offset: u32) -> bool {
+    (BIND..=BIND + 4 * 32).contains(&offset) && (offset - BIND).is_multiple_of(32)
+}
+impl Bindings {
+    pub fn handles(offset: u32) -> bool {
+        offset & 3 == 0
+            && (matches!(offset,HEADER..=0x23cc|SAMPLER_INDEX|SAMPLER_TABLE..=0x1564|TEXTURE_TABLE..=0x157c|TEXTURE_SLOT)
+                || bind_offset(offset))
+    }
+    fn selected(&self) -> Buffer {
+        Buffer {
+            base: address(self.control[1], self.control[2]),
+            bytes: self.control[0],
+        }
+    }
+    pub fn read(&self, offset: u32) -> Result<u32> {
+        if !Self::handles(offset) {
+            return Err(Error::Register(offset));
+        }
+        Ok(match offset {
+            HEADER..=0x238c => self.control[((offset - HEADER) / 4) as usize],
+            DATA..=0x23cc => self.data[((offset - DATA) / 4) as usize],
+            SAMPLER_TABLE..=0x1564 => self.samplers[((offset - SAMPLER_TABLE) / 4) as usize],
+            TEXTURE_TABLE..=0x157c => self.textures[((offset - TEXTURE_TABLE) / 4) as usize],
+            SAMPLER_INDEX => self.mode,
+            TEXTURE_SLOT => self.texture_slot,
+            _ => self.stages[((offset - BIND) / 32) as usize],
+        })
+    }
+    pub fn write(&mut self, offset: u32, value: u32, memory: &mut dyn GuestMemory) -> Result<()> {
+        if !Self::handles(offset) {
+            return Err(Error::Register(offset));
+        }
+        match offset {
+            HEADER..=0x238c => self.control[((offset - HEADER) / 4) as usize] = value,
+            DATA..=0x23cc => {
+                self.store(&value.to_le_bytes(), memory)?;
+                self.data[((offset - DATA) / 4) as usize] = value;
+            }
+            SAMPLER_TABLE..=0x1564 => {
+                self.samplers[((offset - SAMPLER_TABLE) / 4) as usize] = value
+            }
+            TEXTURE_TABLE..=0x157c => {
+                self.textures[((offset - TEXTURE_TABLE) / 4) as usize] = value
+            }
+            SAMPLER_INDEX if value <= 1 => self.mode = value,
+            TEXTURE_SLOT if value < SLOTS as u32 => self.texture_slot = value,
+            SAMPLER_INDEX | TEXTURE_SLOT => return Err(Error::Flags(value)),
+            _ => {
+                let slot = ((value >> 4) & 31) as usize;
+                if value & !0x1f1 != 0 || slot >= SLOTS {
+                    return Err(Error::Flags(value));
+                }
+                let stage = ((offset - BIND) / 32) as usize;
+                let buffer = if value & 1 != 0 {
+                    let b = self.selected();
+                    b.range(0, 4)?;
+                    Some(b)
+                } else {
+                    None
+                };
+                self.slots[stage][slot] = buffer;
+                self.stages[stage] = value;
+            }
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, bytes: &[u8], memory: &mut dyn GuestMemory) -> Result<()> {
+        let n = u32::try_from(bytes.len()).map_err(|_| Error::Limit)?;
+        let base = self.selected().range(self.control[3], n)?;
+        memory.check(base, bytes.len(), Access::Write)?;
+        memory.write_tracked(base, bytes)?;
+        self.control[3] += n;
+        Ok(())
+    }
+
+    /// The FIFO's non-incrementing upload advances the constant buffer's
+    /// cursor once per word. Check the whole span before the first write.
+    pub fn upload(&mut self, words: &[u32], memory: &mut dyn GuestMemory) -> Result<()> {
+        let Some(&last) = words.last() else {
+            return Ok(());
+        };
+        if words.len() > MAX_BYTES as usize / 4 {
+            return Err(Error::Limit);
+        }
+        let bytes = words
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        self.store(&bytes, memory)?;
+        self.data[0] = last;
+        Ok(())
+    }
+
+    pub fn image(
+        &self,
+        word: u16,
+        target: std::ops::Range<u64>,
+        memory: &mut dyn GuestMemory,
+    ) -> Result<Image> {
+        use sampled::{Layout, Pool, SamplerIndex};
+        let handle = self.constant(Stage::Fragment, self.texture_slot, u32::from(word), memory)?;
+        let mode = SamplerIndex::try_from(self.mode).map_err(|_| Error::Flags(self.mode))?;
+        let pool = |p: [u32; 3]| Pool {
+            base: address(p[0], p[1]),
+            maximum_id: p[2],
+        };
+        let textures = pool(self.textures);
+        let mut samplers = pool(self.samplers);
+        // StateUpdater uses the texture table limit for linked samplers,
+        // even when the two tables have different guest addresses.
+        if mode == SamplerIndex::ViaHeaderIndex {
+            samplers.maximum_id = textures.maximum_id;
+        }
+        if textures.maximum_id > i32::MAX as u32 || samplers.maximum_id > i32::MAX as u32 {
+            return Err(Error::Bounds);
+        }
+        let indices =
+            sampled::lookup(handle, mode, textures, samplers).map_err(|_| Error::Address)?;
+        let mut record = |address| -> Result<[u8; 32]> {
+            let mut bytes = [0; 32];
+            memory.check(address, bytes.len(), Access::Read)?;
+            memory.read(address, &mut bytes)?;
+            Ok(bytes)
+        };
+        let texture = record(indices.texture)?;
+        let sampler = record(indices.sampler)?;
+        let desc = sampled::decode(&texture, &sampler)
+            .map_err(|_| Error::Unsupported("2D texture descriptor"))?;
+        if desc.width > 8192 || desc.height > 8192 || desc.span_bytes > 32 * 1024 * 1024 {
+            return Err(Error::Limit);
+        }
+        let end = desc
+            .base
+            .checked_add(desc.span_bytes)
+            .ok_or(Error::Address)?;
+        if target.start >= target.end || target.end > LIMIT {
+            return Err(Error::Bounds);
+        }
+        if desc.base < target.end && target.start < end {
+            return Err(Error::Overlap);
+        }
+        memory.check_copy(desc.base..end, target)?;
+        let size = desc.span_bytes as usize;
+        memory.check(desc.base, size, Access::Read)?;
+        let mut raw = vec![0; size];
+        memory.read(desc.base, &mut raw)?;
+        let row = desc.width as usize * 4;
+        let packed = row * desc.height as usize;
+        let pixels = match desc.layout {
+            Layout::Linear { pitch } => {
+                let stride = pitch as usize;
+                if stride != row {
+                    for y in 1..desc.height as usize {
+                        raw.copy_within(y * stride..y * stride + row, y * row);
+                    }
+                    raw.truncate(packed);
+                }
+                raw
+            }
+            Layout::BlockLinear { gob_blocks_y } => {
+                sampled::tiled_layout(desc.width, desc.height, gob_blocks_y)
+                    .map_err(|_| Error::Layout)?
+                    .unswizzle(&raw)
+                    .map_err(|_| Error::Layout)?
+            }
+        };
+        if pixels.len() != packed {
+            return Err(Error::Size);
+        }
+        Ok(Image {
+            description: desc,
+            pixels,
+        })
+    }
+
+    pub fn constant(
+        &self,
+        stage: Stage,
+        slot: u32,
+        word: u32,
+        memory: &mut dyn GuestMemory,
+    ) -> Result<u32> {
+        let b = self.slots[stage.index()]
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or(Error::Address)?;
+        let base = b.range(word.checked_mul(4).ok_or(Error::Bounds)?, 4)?;
+        let mut bytes = [0; 4];
+        memory.check(base, 4, Access::Read)?;
+        memory.read(base, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryubing_dma::Kind;
+
+    struct Ram([u8; 64]);
+    impl GuestMemory for Ram {
+        fn check(&self, a: u64, n: usize, _: Access) -> Result<()> {
+            if a.checked_add(n as u64).is_some_and(|end| end <= 64) {
+                Ok(())
+            } else {
+                Err(Error::Bounds)
+            }
+        }
+        fn write(&mut self, a: u64, b: &[u8]) -> Result<()> {
+            self.check(a, b.len(), Access::Write)?;
+            self.0[a as usize..][..b.len()].copy_from_slice(b);
+            Ok(())
+        }
+        fn read(&mut self, a: u64, b: &mut [u8]) -> Result<()> {
+            self.check(a, b.len(), Access::Read)?;
+            b.copy_from_slice(&self.0[a as usize..][..b.len()]);
+            Ok(())
+        }
+        fn kind(&self, _: u64) -> Result<Kind> {
+            Ok(Kind::Pitch)
+        }
+        fn timestamp(&mut self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_stage_keeps_its_bound_region_after_the_upload_window_moves() {
+        let mut b = Bindings::default();
+        let mut m = Ram([0; 64]);
+        for (at, value) in [
+            (0x2380, 16),
+            (0x2384, 0),
+            (0x2388, 4),
+            (0x238c, 4),
+            (0x2394, 77),
+            (0x2410, 0x31),
+        ] {
+            b.write(at, value, &mut m).unwrap();
+        }
+        b.upload(&[2, 3], &mut m).unwrap();
+        assert_eq!(b.read(0x238c), Ok(16));
+        assert_eq!(b.read(0x2394), Ok(77));
+        assert_eq!(b.read(0x2390), Ok(3));
+        b.write(0x2388, 32, &mut m).unwrap();
+        b.write(0x238c, 0, &mut m).unwrap();
+        b.write(0x2490, 0x31, &mut m).unwrap();
+        b.upload(&[12, 45, 98], &mut m).unwrap();
+        for (i, n) in [0, 77, 2, 3].into_iter().enumerate() {
+            assert_eq!(b.constant(Stage::Vertex, 3, i as u32, &mut m), Ok(n));
+        }
+        assert_eq!(b.constant(Stage::Fragment, 3, 1, &mut m), Ok(45));
+        m.0[36] = 9;
+        assert_eq!(b.constant(Stage::Fragment, 3, 1, &mut m), Ok(9));
+        b.write(0x2490, 0x30, &mut m).unwrap();
+        assert!(b.constant(Stage::Fragment, 3, 1, &mut m).is_err());
+        assert_eq!(b.constant(Stage::Vertex, 3, 1, &mut m), Ok(77));
+    }
+    #[test]
+    fn bad_uploads_leave_the_cursor_and_memory_intact() {
+        let mut b = Bindings::default();
+        let mut m = Ram([4; 64]);
+        b.write(0x2380, 8, &mut m).unwrap();
+        for (hi, lo, pos, n) in [
+            (0, 60, 0, 2),
+            (0, 0, 4, 2),
+            (0, 0, 1, 1),
+            (0, 1, 0, 1),
+            (0, 4, u32::MAX, 1),
+            (255, u32::MAX - 3, 0, 1),
+            (256, 0, 0, 1),
+        ] {
+            for (at, value) in [(0x2384, hi), (0x2388, lo), (0x238c, pos)] {
+                b.write(at, value, &mut m).unwrap();
+            }
+            assert!(b.upload(&[1, 2][..n], &mut m).is_err());
+            assert_eq!(b.read(0x238c), Ok(pos));
+            assert_eq!(m.0, [4; 64]);
+        }
+        for (at, value) in [
+            (0x2410, 0x121),
+            (0x2410, 3),
+            (0x2420, 1),
+            (0x23d0, 0),
+            (0x2608, 18),
+            (0x1234, 2),
+            (0x2383, 0),
+        ] {
+            assert!(b.write(at, value, &mut m).is_err());
+        }
+    }
+}

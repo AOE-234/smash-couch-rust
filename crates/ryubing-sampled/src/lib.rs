@@ -1,0 +1,657 @@
+#![forbid(unsafe_code)]
+
+//! Pure Maxwell 2D sampled texture descriptor decoding and pool lookup.
+//! All guest descriptor words are little-endian.
+//!
+//! Derived from the Ryujinx MIT reference source.
+//! Copyright (c) Ryujinx Team and Contributors.
+
+const ADDRESS_LIMIT: u64 = 1 << 40;
+const DESCRIPTOR_SIZE: u64 = 32;
+const BYTES_PER_PIXEL: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Rgba8Unorm,
+    Bgra8Unorm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Linear { pitch: u32 },
+    BlockLinear { gob_blocks_y: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MipFilter {
+    None,
+    Nearest,
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressMode {
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sampled {
+    pub base: u64,
+    pub width: u32,
+    pub height: u32,
+    pub layout: Layout,
+    /// Effective channel order after the descriptor swizzle.
+    pub format: Format,
+    pub min_filter: Filter,
+    pub mag_filter: Filter,
+    pub mip_filter: MipFilter,
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+    pub address_p: AddressMode,
+    /// Signed fixed-point LOD bias, in units of 1/256.
+    pub lod_bias_256: i16,
+    /// Unsigned fixed-point LOD bounds, in units of 1/256.
+    pub min_lod_256: u16,
+    pub max_lod_256: u16,
+    /// Validated allocation span including layout padding.
+    pub span_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pool {
+    pub base: u64,
+    /// Inclusive maximum descriptor ID.
+    pub maximum_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SamplerIndex {
+    Independently = 0,
+    ViaHeaderIndex = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorAddresses {
+    pub texture: u64,
+    pub sampler: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolKind {
+    Texture,
+    Sampler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    U,
+    V,
+    P,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    InvalidSamplerIndex(u32),
+    InvalidPoolSpan(PoolKind),
+    IdOutOfBounds {
+        pool: PoolKind,
+        id: u32,
+        maximum_id: u32,
+    },
+    UnsupportedFormat(u32),
+    UnsupportedSwizzle([u32; 4]),
+    UnsupportedDescriptorType(u32),
+    UnsupportedTarget(u32),
+    UnsupportedDepth(u32),
+    UnnormalizedCoordinates,
+    Srgb,
+    MultipleMipLevels,
+    UnsupportedMsaa(u32),
+    InvalidPitch(u32),
+    InvalidGobLayout,
+    InvalidTextureSpan,
+    CompareEnabled,
+    UnsupportedAnisotropy(u32),
+    UnsupportedReduction(u32),
+    InvalidMagFilter(u32),
+    InvalidMinFilter(u32),
+    InvalidMipFilter(u32),
+    UnsupportedAddressMode {
+        axis: Axis,
+        value: u32,
+    },
+    InvalidLodRange,
+}
+
+impl TryFrom<u32> for SamplerIndex {
+    type Error = Error;
+
+    fn try_from(value: u32) -> Result<Self, Error> {
+        match value {
+            0 => Ok(Self::Independently),
+            1 => Ok(Self::ViaHeaderIndex),
+            _ => Err(Error::InvalidSamplerIndex(value)),
+        }
+    }
+}
+
+/// Validate a nonempty half-open guest address range.
+fn valid_span(base: u64, size: u64) -> bool {
+    size != 0
+        && base < ADDRESS_LIMIT
+        && base
+            .checked_add(size)
+            .is_some_and(|end| end <= ADDRESS_LIMIT)
+}
+
+impl Pool {
+    fn address(self, kind: PoolKind, id: u32) -> Result<u64, Error> {
+        // Widen before adding one so maximum_id == u32::MAX cannot wrap.
+        let count = u64::from(self.maximum_id) + 1;
+        let size = count
+            .checked_mul(DESCRIPTOR_SIZE)
+            .ok_or(Error::InvalidPoolSpan(kind))?;
+
+        if !valid_span(self.base, size) {
+            return Err(Error::InvalidPoolSpan(kind));
+        }
+
+        if id > self.maximum_id {
+            return Err(Error::IdOutOfBounds {
+                pool: kind,
+                id,
+                maximum_id: self.maximum_id,
+            });
+        }
+
+        let offset = u64::from(id)
+            .checked_mul(DESCRIPTOR_SIZE)
+            .ok_or(Error::InvalidPoolSpan(kind))?;
+
+        self.base
+            .checked_add(offset)
+            .filter(|&address| valid_span(address, DESCRIPTOR_SIZE))
+            .ok_or(Error::InvalidPoolSpan(kind))
+    }
+}
+
+/// Resolve a real packed shader handle to guest descriptor addresses.
+///
+/// Bits 0..19 contain the texture ID. Bits 20..31 contain the independent
+/// sampler ID. Header indexing instead uses the complete texture ID.
+pub fn lookup(
+    handle: u32,
+    mode: SamplerIndex,
+    textures: Pool,
+    samplers: Pool,
+) -> Result<DescriptorAddresses, Error> {
+    let texture_id = handle & 0x000f_ffff;
+    let sampler_id = match mode {
+        SamplerIndex::Independently => handle >> 20,
+        SamplerIndex::ViaHeaderIndex => texture_id,
+    };
+
+    Ok(DescriptorAddresses {
+        texture: textures.address(PoolKind::Texture, texture_id)?,
+        sampler: samplers.address(PoolKind::Sampler, sampler_id)?,
+    })
+}
+
+fn words(bytes: &[u8; 32]) -> [u32; 8] {
+    std::array::from_fn(|i| {
+        let p = i * 4;
+        u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+    })
+}
+
+fn decode_format(word: u32) -> Result<Format, Error> {
+    // FormatTable.A8B8G8R8Unorm, with all four component types UNORM.
+    // Bit 31 is significant because packed RGBA8 aliases R32Uint.
+    let encoded = word & 0x8007_ffff;
+    if encoded != 0x0002_4908 {
+        return Err(Error::UnsupportedFormat(encoded));
+    }
+
+    let channels = [
+        (word >> 19) & 7,
+        (word >> 22) & 7,
+        (word >> 25) & 7,
+        (word >> 28) & 7,
+    ];
+
+    match channels {
+        [2, 3, 4, 5] => Ok(Format::Rgba8Unorm),
+        [4, 3, 2, 5] => Ok(Format::Bgra8Unorm),
+        _ => Err(Error::UnsupportedSwizzle(channels)),
+    }
+}
+
+pub fn tiled_layout(
+    width: u32,
+    height: u32,
+    gob_blocks_y: u32,
+) -> Result<ryubing_texture::Layout, Error> {
+    let mut texture = ryubing_texture::Texture::new(width as usize, height as usize, 4);
+    texture.gob_y = gob_blocks_y as usize;
+    texture.layout().map_err(|_| Error::InvalidTextureSpan)
+}
+
+fn decode_layout(
+    descriptor_type: u32,
+    word3: u32,
+    width: u32,
+    height: u32,
+) -> Result<(Layout, u64), Error> {
+    let row_bytes = width
+        .checked_mul(BYTES_PER_PIXEL)
+        .ok_or(Error::InvalidTextureSpan)?;
+
+    match descriptor_type {
+        2 => {
+            let pitch = (word3 & 0xffff) << 5;
+            if pitch < row_bytes {
+                return Err(Error::InvalidPitch(pitch));
+            }
+
+            let size = u64::from(pitch)
+                .checked_mul(u64::from(height))
+                .ok_or(Error::InvalidTextureSpan)?;
+
+            Ok((Layout::Linear { pitch }, size))
+        }
+        3 => {
+            let x_log2 = word3 & 7;
+            let y_log2 = (word3 >> 3) & 7;
+            let z_log2 = (word3 >> 6) & 7;
+            let tile_x_log2 = (word3 >> 10) & 7;
+
+            if x_log2 != 0 || y_log2 > 5 || z_log2 != 0 || tile_x_log2 != 0 {
+                return Err(Error::InvalidGobLayout);
+            }
+
+            let gob_blocks_y = 1u32 << y_log2;
+            // SizeCalculator shortens level zero for small sampled images.
+            // Presentation surfaces follow a different, fixed-height rule.
+            let size = tiled_layout(width, height, gob_blocks_y)?.guest_size() as u64;
+            Ok((Layout::BlockLinear { gob_blocks_y }, size))
+        }
+        other => Err(Error::UnsupportedDescriptorType(other)),
+    }
+}
+
+fn address_mode(axis: Axis, value: u32) -> Result<AddressMode, Error> {
+    match value {
+        0 => Ok(AddressMode::Repeat),
+        1 => Ok(AddressMode::MirroredRepeat),
+        2 => Ok(AddressMode::ClampToEdge),
+        _ => Err(Error::UnsupportedAddressMode { axis, value }),
+    }
+}
+
+fn filter(value: u32, error: fn(u32) -> Error) -> Result<Filter, Error> {
+    match value {
+        1 => Ok(Filter::Nearest),
+        2 => Ok(Filter::Linear),
+        _ => Err(error(value)),
+    }
+}
+
+/// Decode one normalized, single-level, non-array 2D color texture.
+///
+/// The inputs are exactly one texture descriptor and one sampler descriptor.
+/// This function performs no guest memory reads.
+pub fn decode(texture: &[u8; 32], sampler: &[u8; 32]) -> Result<Sampled, Error> {
+    let t = words(texture);
+    let s = words(sampler);
+
+    let format = decode_format(t[0])?;
+
+    if t[4] & (1 << 22) != 0 || s[0] & (1 << 13) != 0 {
+        return Err(Error::Srgb);
+    }
+
+    let target = (t[4] >> 23) & 0xf;
+    if target != 1 {
+        return Err(Error::UnsupportedTarget(target));
+    }
+
+    let depth = ((t[5] >> 16) & 0x3fff) + 1;
+    if depth != 1 {
+        return Err(Error::UnsupportedDepth(depth));
+    }
+
+    if t[5] & (1 << 31) == 0 {
+        return Err(Error::UnnormalizedCoordinates);
+    }
+
+    // Level count minus one, base level, and inclusive maximum level.
+    if t[3] >> 28 != 0 || t[7] & 0xff != 0 {
+        return Err(Error::MultipleMipLevels);
+    }
+
+    let msaa = (t[7] >> 8) & 0xf;
+    if msaa != 0 {
+        return Err(Error::UnsupportedMsaa(msaa));
+    }
+
+    // Preserve all sixteen extracted high address bits before checking VA.
+    let base = u64::from(t[1]) | (u64::from(t[2] & 0xffff) << 32);
+    let width = (t[4] & 0xffff) + 1;
+    let height = (t[5] & 0xffff) + 1;
+    let descriptor_type = (t[2] >> 21) & 7;
+
+    let (layout, span_bytes) = decode_layout(descriptor_type, t[3], width, height)?;
+
+    if !valid_span(base, span_bytes) {
+        return Err(Error::InvalidTextureSpan);
+    }
+
+    if s[0] & (1 << 9) != 0 {
+        return Err(Error::CompareEnabled);
+    }
+
+    // SamplerDescriptor's anisotropy LUT maps index zero to 1x.
+    let anisotropy = (s[0] >> 20) & 7;
+    if anisotropy != 0 {
+        return Err(Error::UnsupportedAnisotropy(anisotropy));
+    }
+
+    let reduction = (s[1] >> 10) & 3;
+    if reduction != 0 {
+        return Err(Error::UnsupportedReduction(reduction));
+    }
+
+    let address_u = address_mode(Axis::U, s[0] & 7)?;
+    let address_v = address_mode(Axis::V, (s[0] >> 3) & 7)?;
+    let address_p = address_mode(Axis::P, (s[0] >> 6) & 7)?;
+
+    let mag_filter = filter(s[1] & 3, Error::InvalidMagFilter)?;
+    let min_filter = filter((s[1] >> 4) & 3, Error::InvalidMinFilter)?;
+    let mip_filter = match (s[1] >> 6) & 3 {
+        1 => MipFilter::None,
+        2 => MipFilter::Nearest,
+        3 => MipFilter::Linear,
+        value => return Err(Error::InvalidMipFilter(value)),
+    };
+
+    // Sign-extend the original 13-bit fixed-point field.
+    let raw_bias = ((s[1] >> 12) & 0x1fff) as i16;
+    let lod_bias_256 = (raw_bias << 3) >> 3;
+    let min_lod_256 = (s[2] & 0xfff) as u16;
+    let max_lod_256 = ((s[2] >> 12) & 0xfff) as u16;
+
+    if min_lod_256 > max_lod_256 {
+        return Err(Error::InvalidLodRange);
+    }
+
+    Ok(Sampled {
+        base,
+        width,
+        height,
+        layout,
+        format,
+        min_filter,
+        mag_filter,
+        mip_filter,
+        address_u,
+        address_v,
+        address_p,
+        lod_bias_256,
+        min_lod_256,
+        max_lod_256,
+        span_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic 16x8 RGBA8, 64-byte pitch, guest VA 0x12_3456_7800.
+    const LINEAR: [u32; 8] = [
+        0x58d2_4908,
+        0x3456_7800,
+        0x0040_0012,
+        0x0000_0002,
+        0x0080_000f,
+        0x8000_0007,
+        0,
+        0,
+    ];
+
+    // Synthetic 17x9 BGRA8, four GOBs vertically per block.
+    const BLOCK: [u32; 8] = [
+        0x54e2_4908,
+        0x0000_4000,
+        0x0060_0000,
+        0x0000_0010,
+        0x0080_0010,
+        0x8000_0008,
+        0,
+        0,
+    ];
+
+    // Clamp U, mirrored repeat V, repeat P, nearest, no mip filtering.
+    const POINT: [u32; 8] = [0x0a, 0x51, 0, 0, 0, 0, 0, 0];
+
+    // Clamp all axes, linear min/mag, linear mip filtering, max LOD 15.
+    const LINEAR_SAMPLER: [u32; 8] = [0x92, 0xe2, 0x00f0_0000, 0, 0, 0, 0, 0];
+
+    fn bytes(words: [u32; 8]) -> [u8; 32] {
+        std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4])
+    }
+
+    fn sample(t: [u32; 8], s: [u32; 8]) -> Result<Sampled, Error> {
+        decode(&bytes(t), &bytes(s))
+    }
+
+    #[test]
+    fn linear_example() {
+        let d = sample(LINEAR, POINT).unwrap();
+        assert_eq!(d.base, 0x12_3456_7800);
+        assert_eq!((d.width, d.height), (16, 8));
+        assert_eq!(d.layout, Layout::Linear { pitch: 64 });
+        assert_eq!(d.span_bytes, 512);
+        assert_eq!(d.format, Format::Rgba8Unorm);
+        assert_eq!(d.min_filter, Filter::Nearest);
+        assert_eq!(d.mag_filter, Filter::Nearest);
+        assert_eq!(d.mip_filter, MipFilter::None);
+        assert_eq!(d.address_u, AddressMode::ClampToEdge);
+        assert_eq!(d.address_v, AddressMode::MirroredRepeat);
+        assert_eq!(d.address_p, AddressMode::Repeat);
+    }
+
+    #[test]
+    fn block_example() {
+        let d = sample(BLOCK, LINEAR_SAMPLER).unwrap();
+        assert_eq!(d.format, Format::Bgra8Unorm);
+        assert_eq!((d.width, d.height), (17, 9));
+        assert_eq!(d.layout, Layout::BlockLinear { gob_blocks_y: 4 });
+        // The 9-row texture uses two GOBs per column at this level.
+        assert_eq!(d.span_bytes, 128 * 16);
+        assert_eq!(d.min_filter, Filter::Linear);
+        assert_eq!(d.mag_filter, Filter::Linear);
+        assert_eq!(d.mip_filter, MipFilter::Linear);
+        assert_eq!(d.max_lod_256, 3840);
+    }
+
+    #[test]
+    fn short_tiled_images_shrink_the_base_level_before_rounding() {
+        for (h, padded) in [
+            (1, 8),
+            (8, 8),
+            (9, 16),
+            (16, 16),
+            (17, 32),
+            (31, 32),
+            (33, 64),
+        ] {
+            let mut tic = BLOCK;
+            tic[5] = 0x8000_0000 | (h - 1);
+            assert_eq!(sample(tic, POINT).unwrap().span_bytes, 128 * padded);
+        }
+    }
+
+    #[test]
+    fn independent_filters_and_signed_bias() {
+        let mut s = POINT;
+        s[1] = 0x01f0_0061;
+        let d = sample(LINEAR, s).unwrap();
+        assert_eq!(d.min_filter, Filter::Linear);
+        assert_eq!(d.mag_filter, Filter::Nearest);
+        assert_eq!(d.lod_bias_256, -256);
+    }
+
+    #[test]
+    fn malformed_textures() {
+        for (index, mask) in [
+            (0, 1),
+            (0, 1 << 31),
+            (0, 1 << 19),
+            (2, 1 << 8),
+            (2, 1 << 22),
+            (3, 1 << 28),
+            (4, 1 << 22),
+            (4, 1 << 23),
+            (5, 1 << 16),
+            (5, 1 << 31),
+            (7, 1),
+            (7, 0x10),
+            (7, 0x100),
+        ] {
+            let mut t = LINEAR;
+            t[index] ^= mask;
+            assert!(sample(t, POINT).is_err(), "word {index}, mask {mask:#x}");
+        }
+
+        for pitch in [0, 1] {
+            let mut t = LINEAR;
+            t[3] = pitch;
+            assert_eq!(sample(t, POINT), Err(Error::InvalidPitch(pitch * 32)));
+        }
+
+        for flags in [1, 6 << 3, 7 << 3, 1 << 6, 1 << 10] {
+            let mut t = BLOCK;
+            t[3] = flags;
+            assert_eq!(sample(t, POINT), Err(Error::InvalidGobLayout));
+        }
+    }
+
+    #[test]
+    fn malformed_samplers() {
+        for (index, value) in [
+            (0, 3),
+            (0, 3 << 3),
+            (0, 3 << 6),
+            (0, 1 << 9),
+            (0, 1 << 13),
+            (0, 1 << 20),
+            (1, 0x50),
+            (1, 0x53),
+            (1, 0x41),
+            (1, 0x71),
+            (1, 0x11),
+            (1, 0x451),
+            (2, 1),
+        ] {
+            let mut s = POINT;
+            s[index] = value;
+            assert!(sample(LINEAR, s).is_err(), "word {index}, value {value:#x}");
+        }
+    }
+
+    #[test]
+    fn texture_address_boundary() {
+        let mut t = LINEAR;
+        t[2] = 0x0040_00ff;
+        t[1] = 0xffff_fe00;
+        assert_eq!(sample(t, POINT).unwrap().span_bytes, 512);
+        t[1] += 1;
+        assert_eq!(sample(t, POINT), Err(Error::InvalidTextureSpan));
+
+        let mut t = BLOCK;
+        t[2] = 0x0060_00ff;
+        t[1] = 0xffff_f801;
+        assert_eq!(sample(t, POINT), Err(Error::InvalidTextureSpan));
+    }
+
+    #[test]
+    fn packed_handle_and_inclusive_bounds() {
+        let t = Pool {
+            base: 0x1000,
+            maximum_id: 0x12345,
+        };
+        let s = Pool {
+            base: 0x8000,
+            maximum_id: 0xabc,
+        };
+        let handle = 0xabc1_2345;
+
+        let d = lookup(handle, SamplerIndex::Independently, t, s).unwrap();
+        assert_eq!(d.texture, 0x2478a0);
+        assert_eq!(d.sampler, 0x1d780);
+
+        let mode = SamplerIndex::ViaHeaderIndex;
+        assert!(matches!(
+            lookup(handle, mode, t, s),
+            Err(Error::IdOutOfBounds {
+                pool: PoolKind::Sampler,
+                ..
+            })
+        ));
+
+        let linked = Pool {
+            maximum_id: 0x12345,
+            ..s
+        };
+        assert_eq!(lookup(handle, mode, t, linked).unwrap().sampler, 0x24e8a0);
+        assert_eq!(
+            SamplerIndex::try_from(2),
+            Err(Error::InvalidSamplerIndex(2))
+        );
+    }
+
+    #[test]
+    fn pool_address_boundary() {
+        let p = Pool {
+            base: ADDRESS_LIMIT - 32,
+            maximum_id: 0,
+        };
+        let mode = SamplerIndex::Independently;
+        assert_eq!(lookup(0, mode, p, p).unwrap().texture, ADDRESS_LIMIT - 32);
+        assert!(lookup(1, mode, p, p).is_err());
+
+        for bad in [
+            Pool {
+                base: ADDRESS_LIMIT - 31,
+                maximum_id: 0,
+            },
+            Pool {
+                base: u64::MAX,
+                maximum_id: 0,
+            },
+            Pool {
+                base: ADDRESS_LIMIT - 32,
+                maximum_id: 1,
+            },
+            Pool {
+                base: ADDRESS_LIMIT - 32,
+                maximum_id: u32::MAX,
+            },
+        ] {
+            assert_eq!(
+                lookup(0, mode, bad, p),
+                Err(Error::InvalidPoolSpan(PoolKind::Texture))
+            );
+        }
+    }
+}

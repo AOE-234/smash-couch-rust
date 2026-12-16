@@ -6,6 +6,7 @@ use ryubing_cpu::Memory;
 use ryubing_dma::{self as dma, GuestMemory};
 use ryubing_draw::{
     State as DrawState,
+    bindings::Bindings,
     render::{Backend, Cache, Job, MAX_PROGRAM_BYTES},
 };
 use ryubing_fifo::{self as fifo, Bus, Engine};
@@ -184,6 +185,7 @@ impl dma::GuestMemory for Mmu<'_> {
 type Upload = dma::InlineToMemory<Box<[u8]>>;
 struct Drawing {
     registers: DrawState,
+    bindings: Bindings,
     programs: Cache,
     host: Option<Box<dyn Backend>>,
 }
@@ -217,6 +219,7 @@ impl Drawing {
                     target,
                     vertex: &vertex,
                     fragment: &fragment,
+                    bindings: &self.bindings,
                 },
                 mmu,
                 host.as_mut(),
@@ -271,6 +274,9 @@ impl Bus for Devices<'_> {
                     .read(offset)
                     .ok_or(fifo::Error::Bus("The draw register is unavailable."))
             }
+            Engine::ThreeD if Bindings::handles(offset) => {
+                self.draw.bindings.read(offset).map_err(convert)
+            }
             Engine::ThreeD => self.color.read(offset).map_err(convert),
             Engine::InlineToMemory => self.inline.read(offset).map_err(convert),
             Engine::Fifo => self.control.read(offset).map_err(sync_error),
@@ -296,6 +302,11 @@ impl Bus for Devices<'_> {
             {
                 self.draw.issue(offset, value, self.color, &mut self.mmu)
             }
+            Engine::ThreeD if Bindings::handles(offset) => self
+                .draw
+                .bindings
+                .write(offset, value, &mut self.mmu)
+                .map_err(convert),
             Engine::ThreeD => self.color.write(offset, value, &mut self.mmu).map_err(|_| {
                 fifo::Error::Bus("The requested 3D operation or color target is unavailable.")
             }),
@@ -305,6 +316,12 @@ impl Bus for Devices<'_> {
                 .write(offset, value, &mut self.mmu)
                 .map_err(|_| fifo::Error::Bus("Unsupported 2D copy or surface layout.")),
         }
+    }
+    fn uniform_data(&mut self, words: &[u32]) -> fifo::Result<()> {
+        self.draw
+            .bindings
+            .upload(words, &mut self.mmu)
+            .map_err(convert)
     }
     fn inline_data(&mut self, engine: Engine, words: &[u32]) -> fifo::Result<()> {
         // Both the scalar DATA method and the original span upload ignore
@@ -341,6 +358,7 @@ impl Channel {
         Ok(Self {
             draw: Drawing {
                 registers: DrawState::at_reset(),
+                bindings: Bindings::default(),
                 programs: Cache::default(),
                 host: None,
             },
@@ -682,6 +700,7 @@ mod tests {
     // A deterministic recorder, not a GPU. Verify the actual request that
     // reaches the native boundary and exercise texture round-trip separately.
     struct Recorder {
+        sampled: bool,
         calls: std::rc::Rc<std::cell::Cell<usize>>,
         fail: bool,
     }
@@ -693,6 +712,26 @@ mod tests {
         ) -> ryubing_draw::render::Result<()> {
             self.calls.set(self.calls.get() + 1);
             assert_eq!(pass.extent(), [32, 8]);
+            if self.sampled {
+                let image = pass
+                    .image()
+                    .expect("a sampled draw must bind the guest texture");
+                let desc = image.description();
+                assert_eq!((desc.width, desc.height), (4, 2));
+                assert_eq!(pass.program().texture_word(), Some(3));
+                assert!(
+                    pass.program()
+                        .source()
+                        .contains("image0.sample(sampler0, float2(in.color.x, in.color.y))")
+                );
+                let mut expected = (0u8..32).collect::<Vec<_>>();
+                if self.calls.get() == 3 {
+                    expected[0] = 77;
+                }
+                assert_eq!(image.pixels(), expected);
+            } else {
+                assert!(pass.image().is_none());
+            }
             assert_eq!(pass.scissor(), [0, 0, 32, 8]);
             assert_eq!(pass.vertices().len(), 3);
             assert_eq!(pass.vertices()[2].position, [0., 1., 0., 1.]);
@@ -741,15 +780,23 @@ mod tests {
     }
     #[test]
     fn real_fifo_registers_fetch_checked_shaders_vertices_and_tiled_pixels() {
-        render_triangle(false);
+        render_triangle(false, None);
     }
 
     #[test]
     fn indexed_fifo_draw_uses_the_bound_table_to_reorder_real_vertices() {
-        render_triangle(true);
+        render_triangle(true, None);
     }
 
-    fn render_triangle(indexed: bool) {
+    #[test]
+    fn a_padded_texture_uses_the_bound_uniform_and_ignores_row_padding() {
+        render_triangle(true, Some(false));
+    }
+    #[test]
+    fn a_tiled_texture_uses_the_header_index_for_its_sampler() {
+        render_triangle(false, Some(true));
+    }
+    fn render_triangle(indexed: bool, tiled: Option<bool>) {
         let (mut memory, driver, base) = mapped_fixture(5 * PAGE);
         let target = base + 4 * PAGE;
         let vb = base + 3 * PAGE;
@@ -765,13 +812,23 @@ mod tests {
         );
         let fragment = shader(
             5,
-            [
-                0xe003_ff88_0ff7_ff00,
-                0xe003_ff88_4ff7_ff01,
-                0xe003_ff88_8ff7_ff02,
-                0xe003_ff88_cff7_ff03,
-                0xe300_0000_0007_000f,
-            ],
+            if tiled.is_some() {
+                [
+                    0xe003_ff88_0ff7_ff00,
+                    0xe003_ff88_4ff7_ff01,
+                    0xc038_0037_aff7_0000,
+                    0x50b0_0000_0007_0f00,
+                    0xe300_0000_0007_000f,
+                ]
+            } else {
+                [
+                    0xe003_ff88_0ff7_ff00,
+                    0xe003_ff88_4ff7_ff01,
+                    0xe003_ff88_8ff7_ff02,
+                    0xe003_ff88_cff7_ff03,
+                    0xe300_0000_0007_000f,
+                ]
+            },
         );
         memory.write(2 * PAGE, &vertex).unwrap();
         memory.write(3 * PAGE, &fragment).unwrap();
@@ -787,6 +844,52 @@ mod tests {
             memory.write(4 * PAGE + 0x100, &[0xff, 3, 1, 2]).unwrap();
         }
         memory.write(4 * PAGE, &bytes).unwrap();
+        let mut bindings = Vec::new();
+        if let Some(tiled) = tiled {
+            let (tic, tsc, cbuf, tex) = (vb + 0x1e0, vb + 0x2e0, vb + 0x180, vb + 0x500);
+            let descriptor = [
+                0x58d2_4908,
+                tex as u32,
+                ((tex >> 32) as u32) | if tiled { 0x0060_0000 } else { 0x0040_0000 },
+                if tiled { 0x10 } else { 1 },
+                0x0080_0003,
+                0x8000_0001,
+                0,
+                0,
+            ];
+            let sampler: [u32; 8] = [0x0a, 0x51, 0, 0, 0, 0, 0, 0];
+            let words = |a: [u32; 8]| a.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            memory.write(4 * PAGE + 0x200, &words(descriptor)).unwrap();
+            memory.write(4 * PAGE + 0x300, &words(sampler)).unwrap();
+            // Maxwell within-GOB byte addresses for the first 16 columns
+            // of rows zero and one are 0..16 and 16..32 respectively.
+            memory.write(4 * PAGE + 0x500, &[0xa5; 512]).unwrap();
+            memory
+                .write(4 * PAGE + 0x500, &(0..16).collect::<Vec<_>>())
+                .unwrap();
+            memory
+                .write(
+                    4 * PAGE + if tiled { 0x510 } else { 0x520 },
+                    &(16..32).collect::<Vec<_>>(),
+                )
+                .unwrap();
+            bindings.extend([
+                (0x2380, 16),
+                (0x2384, (cbuf >> 32) as u32),
+                (0x2388, cbuf as u32),
+                (0x238c, 12),
+                (0x2390, if tiled { 0x5550_0001 } else { 0x0010_0001 }),
+                (0x2490, 0x21),
+                (0x2608, 2),
+                (0x1234, u32::from(tiled)),
+                (0x155c, (tsc >> 32) as u32),
+                (0x1560, tsc as u32),
+                (0x1564, u32::from(!tiled)),
+                (0x1574, (tic >> 32) as u32),
+                (0x1578, tic as u32),
+                (0x157c, 1),
+            ]);
+        }
         // The marker is padding, outside the visible rows of the first GOB.
         memory.write(5 * PAGE + 512, &[0xab; 4]).unwrap();
         let mut words = Vec::new();
@@ -838,6 +941,7 @@ mod tests {
             (0x1f04, (vb + 71) as u32),
         ]
         .into_iter()
+        .chain(bindings)
         .chain(if indexed {
             vec![
                 (0x17c8, (ib >> 32) as u32),
@@ -872,6 +976,7 @@ mod tests {
             )
         };
         channel.graphics(Box::new(Recorder {
+            sampled: tiled.is_some(),
             calls: count.clone(),
             fail: true,
         }));
@@ -880,18 +985,35 @@ mod tests {
         assert_eq!(memory.bytes::<4>(5 * PAGE + 2048).unwrap(), [0; 4]);
         let mut channel = Channel::new().unwrap();
         channel.graphics(Box::new(Recorder {
+            sampled: tiled.is_some(),
             calls: count.clone(),
             fail: false,
         }));
-        for _ in 0..2 {
-            run(&mut channel, &mut memory).unwrap();
+        run(&mut channel, &mut memory).unwrap();
+        if tiled.is_some() {
+            // Keep the descriptor, shader and guest address intact.
+            // The next call must still see the new first texel.
+            memory.write(4 * PAGE + 0x500, &[77]).unwrap();
         }
+        run(&mut channel, &mut memory).unwrap();
         assert_eq!(count.get(), 3);
         assert_eq!(
             memory.bytes::<4>(5 * PAGE + 2048).unwrap(),
             [17, 34, 51, 68]
         );
         assert_eq!(memory.bytes::<4>(5 * PAGE + 512).unwrap(), [0xab; 4]);
+        if tiled.is_some() {
+            // A warm program must re-read its texture metadata. Redirect
+            // to the current render target and require a clean rejection.
+            memory
+                .write(4 * PAGE + 0x204, &(target as u32).to_le_bytes())
+                .unwrap();
+            assert!(run(&mut channel, &mut memory).is_err());
+            assert_eq!(count.get(), 3);
+            memory
+                .write(4 * PAGE + 0x204, &((vb + 0x500) as u32).to_le_bytes())
+                .unwrap();
+        }
         // Same address, different shader. It must not reuse the old program.
         memory.write(3 * PAGE + 88, &[0; 8]).unwrap();
         assert!(run(&mut channel, &mut memory).is_err());

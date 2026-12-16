@@ -18,11 +18,13 @@
 //! Fragment input:
 //! - IPA 0x080..=0x08c -> float4 color [[user(locn0)]]
 //! - Center sampling with no perspective correction.
+//! - TEX and TEXS share one bound 2D texture and sampler at index 0.
+//!   The handle offset is measured in words within the selected buffer.
 //!
 //! Fragment output:
 //! - R0, R1, R2, R3 -> float4 color0 [[color(0)]]
 //!
-//! All offsets are byte offsets. Each lane occupies four bytes.
+//! Attribute offsets are byte offsets. Each lane occupies four bytes.
 //! Vertex buffer 1 carries the two float4 values used to convert Maxwell
 //! coordinates, depth and orientation to the Metal viewport.
 //!
@@ -32,6 +34,7 @@
 //!
 //! Translation builds source without accessing the host graphics device.
 
+mod sample;
 use ryubing_shader_graph::{ShaderStage, parse_graphics};
 use ryubing_shader_isa::{Decoded, decode};
 use std::fmt;
@@ -124,6 +127,7 @@ enum Value {
     Position(char),
     Color(char),
     Temp(usize),
+    Sample(usize, char),
 }
 
 impl fmt::Display for Value {
@@ -133,6 +137,7 @@ impl fmt::Display for Value {
             Self::Position(lane) => write!(f, "in.position.{lane}"),
             Self::Color(lane) => write!(f, "in.color.{lane}"),
             Self::Temp(index) => write!(f, "t{index}"),
+            Self::Sample(index, lane) => write!(f, "s{index}.{lane}"),
         }
     }
 }
@@ -143,6 +148,7 @@ struct Translator {
     color: [Option<Value>; 4],
     reads_position: bool,
     reads_color: bool,
+    texture_word: Option<u16>,
     body: String,
 }
 
@@ -154,6 +160,7 @@ impl Translator {
             color: [None; 4],
             reads_position: false,
             reads_color: false,
+            texture_word: None,
             body: String::new(),
         }
     }
@@ -322,6 +329,41 @@ impl Translator {
                 format!("fma({}, {imm32}, {})", self.read(a)?, self.read(d)?)
             }
 
+            "Tex" | "Texs" => {
+                if stage != Stage::Fragment {
+                    return Err(WrongStage);
+                }
+                let tex = sample::decode(raw).map_err(|_| UnsupportedEncoding)?;
+                if self
+                    .texture_word
+                    .is_some_and(|old| old != tex.handle_word_offset)
+                {
+                    return Err(UnsupportedEncoding);
+                }
+                self.texture_word = Some(tex.handle_word_offset);
+                // Both sources precede all four writes. Coordinates and
+                // results can share registers without changing the sample.
+                let x = self.read(usize::from(tex.coords[0]))?;
+                let y = self.read(usize::from(tex.coords[1]))?;
+                let lod = match tex.mode {
+                    sample::Mode::Auto => "",
+                    sample::Mode::LevelZero => ", level(0.0f)",
+                };
+                let line = format!(
+                    "    const float4 s{index} = image0.sample(sampler0, float2({x}, {y}){lod});\n"
+                );
+                if line.len() > MAX_SOURCE_BYTES.saturating_sub(self.body.len()) {
+                    return Err(SourceLimit);
+                }
+                self.body.push_str(&line);
+                for (lane, dest) in LANES.into_iter().zip(tex.rgba) {
+                    if let Some(reg) = dest {
+                        self.write(usize::from(reg), Value::Sample(index, lane))?;
+                    }
+                }
+                return Ok(());
+            }
+
             "Ipa" => {
                 if stage != Stage::Fragment {
                     return Err(WrongStage);
@@ -436,6 +478,15 @@ impl Translator {
                     ""
                 };
 
+                let mut arguments = arguments.to_owned();
+                if self.texture_word.is_some() {
+                    if !arguments.is_empty() {
+                        arguments.push_str(", ");
+                    }
+                    arguments.push_str(
+                        "texture2d<float> image0 [[texture(0)]], sampler sampler0 [[sampler(0)]]",
+                    );
+                }
                 source.push_str("struct FragmentOut {\n    float4 color0 [[color(0)]];\n};\n\n");
                 source.push_str(&format!(
                     "fragment FragmentOut fragmentMain({arguments}) {{\n"
@@ -484,6 +535,7 @@ struct Compiled {
     position: bool,
     color: bool,
     writes_color: bool,
+    texture_word: Option<u16>,
 }
 
 fn compile(stage: Stage, ops: &[Decoded]) -> Result<Compiled, Error> {
@@ -525,12 +577,14 @@ fn compile(stage: Stage, ops: &[Decoded]) -> Result<Compiled, Error> {
             let position = translator.reads_position;
             let color = translator.reads_color;
             let writes_color = translator.color.iter().all(Option::is_some);
+            let texture_word = translator.texture_word;
             let source = translator.finish(stage).map_err(error)?;
             return Ok(Compiled {
                 source,
                 position,
                 color,
                 writes_color,
+                texture_word,
             });
         }
 
@@ -550,6 +604,7 @@ pub struct Program {
     position: bool,
     color: bool,
     lengths: [usize; 2],
+    texture_word: Option<u16>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum LinkError {
@@ -617,10 +672,15 @@ impl Program {
             position: v.position,
             color: v.color,
             lengths: [vs, fs],
+            texture_word: f.texture_word,
         })
     }
     pub fn source(&self) -> &str {
         &self.source
+    }
+    /// The handle is read again at draw time, independent of cached shader text.
+    pub fn texture_word(&self) -> Option<u16> {
+        self.texture_word
     }
     pub fn needs_position(&self) -> bool {
         self.position
@@ -680,6 +740,27 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn two_dimensional_samples_link_and_capture_inputs_before_destinations() {
+        for (word, level_zero) in [
+            (0xc038_0037_aff7_0000, false), // TEX, R0/R1 to R0..R3
+            (0xd850_0030_2017_0000, true),  // TEXS.LZ, R0/R1 to R0,R1 and R2,R3
+        ] {
+            let fragment = [FRAGMENT[0], FRAGMENT[1], word, END];
+            let p = Program::link(&graphics(1, &VERTEX), &graphics(5, &fragment)).unwrap();
+            assert_eq!(p.texture_word(), Some(3));
+            let source = p.source();
+            assert!(source.contains("texture2d<float> image0 [[texture(0)]]"));
+            assert!(source.contains("image0.sample(sampler0, float2(in.color.x, in.color.y)"));
+            assert_eq!(source.contains("level(0.0f)"), level_zero);
+            assert!(source.contains("float4(s2.x, s2.y, s2.z, s2.w)"));
+        }
+        let word = 0xc038_0037_aff7_0000;
+        let bad = [FRAGMENT[0], FRAGMENT[1], word, word ^ (1 << 36), END];
+        assert_eq!(failure(Stage::Fragment, &bad).kind, UnsupportedEncoding);
+        assert_eq!(failure(Stage::Vertex, &[word, END]).kind, WrongStage);
+    }
+
     #[test]
     fn two_real_headers_link_without_external_source_text() {
         let v = graphics(1, &VERTEX);

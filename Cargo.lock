@@ -757,6 +757,7 @@ dependencies = [
  "ryubing-color",
  "ryubing-dma",
  "ryubing-index",
+ "ryubing-sampled",
  "ryubing-shader-msl",
  "ryubing-texture",
 ]
@@ -857,6 +858,13 @@ dependencies = [
 [[package]]
 name = "ryubing-nvmap"
 version = "0.1.0"
+
+[[package]]
+name = "ryubing-sampled"
+version = "0.1.0"
+dependencies = [
+ "ryubing-texture",
+]
 
 [[package]]
 name = "ryubing-shader-graph"

@@ -1,5 +1,6 @@
 //! Native Metal implementation of the screen-copy path in MetalRenderer,
 //! Window, Pipeline and Blit.metal. No host graphics backend is substituted.
+mod sampling;
 mod triangles;
 use crate::{Crop, Error, Frame, Result};
 use block2::RcBlock;

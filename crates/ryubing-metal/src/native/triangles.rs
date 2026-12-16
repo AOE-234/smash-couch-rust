@@ -26,6 +26,7 @@ struct Raster {
     pipelines: VecDeque<Cached>,
     // A shared texture returns here only after confirmed GPU completion.
     target: Option<Object<dyn MTLTexture>>,
+    sampled: Option<sampling::Source>,
 }
 /// Construction is lazy. Programs that only copy images never pay for
 /// a second Metal queue, nor do they submit a guest draw.
@@ -215,6 +216,13 @@ impl Raster {
         let state = self.prepared(job)?;
         let device = self.device.as_ref().ok_or(Error::Device)?;
         let fmt = format(job);
+        if job.image().is_some() != job.program().texture_word().is_some() {
+            return Err(Error::Shader);
+        }
+        let sampled = job
+            .image()
+            .map(|image| sampling::Source::prepare(device, self.sampled.take(), image))
+            .transpose()?;
         let texture = if let Some(previous) = self.target.take()
             && previous.width() == width
             && previous.height() == height
@@ -266,6 +274,9 @@ impl Raster {
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or(Error::Command)?;
         encoder.setRenderPipelineState(&state);
+        if let Some(source) = &sampled {
+            source.bind(&encoder);
+        }
         if job.blend().equations.is_some() {
             let [r, g, b, a] = job.blend().constant();
             encoder.setBlendColorRed_green_blue_alpha(r, g, b, a);
@@ -344,6 +355,9 @@ impl Raster {
             texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(ptr, job.row_bytes(), region, 0)
         }
         self.target = Some(texture);
+        if let Some(source) = sampled {
+            self.sampled = Some(source);
+        }
         Ok(())
     }
 }

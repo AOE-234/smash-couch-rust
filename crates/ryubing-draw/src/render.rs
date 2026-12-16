@@ -1,6 +1,9 @@
 //! The CPU side of a draw. Validate and stage each guest read before issuing
 //! work. Only a successful draw can publish pixels to the guest address space.
-use super::{Draw, MAX_OUTPUT_VERTICES, Vertex};
+use super::{
+    Draw, MAX_OUTPUT_VERTICES, Vertex,
+    bindings::{Bindings, Image},
+};
 use ryubing_color::ColorTarget;
 pub use ryubing_color::{blend, viewport};
 use ryubing_dma::{Access, GuestMemory};
@@ -22,8 +25,12 @@ pub struct Pass<'a> {
     target: ColorTarget,
     program: &'a Program,
     vertices: Vec<Vertex>,
+    image: Option<Image>,
 }
 impl Pass<'_> {
+    pub fn image(&self) -> Option<&Image> {
+        self.image.as_ref()
+    }
     pub fn program(&self) -> &Program {
         self.program
     }
@@ -108,6 +115,7 @@ impl Cache {
             target,
             vertex,
             fragment,
+            bindings,
         } = job;
         let width = target.width as usize;
         let height = target.height as usize;
@@ -164,7 +172,16 @@ impl Cache {
         if vertices.len() > MAX_OUTPUT_VERTICES as usize || !vertices.len().is_multiple_of(3) {
             return Err("Incomplete triangle data.");
         }
+        let image = program
+            .texture_word()
+            .map(|word| {
+                bindings
+                    .image(word, target.base..target.base + size as u64, memory)
+                    .map_err(|_| "The shader texture or its sampling settings are unavailable.")
+            })
+            .transpose()?;
         let pass = Pass {
+            image,
             target,
             program,
             vertices,
@@ -199,4 +216,5 @@ pub struct Job<'a> {
     pub target: ColorTarget,
     pub vertex: &'a [u8],
     pub fragment: &'a [u8],
+    pub bindings: &'a Bindings,
 }

@@ -12,3 +12,4 @@ ryubing-dma = {path = "../ryubing-dma"}
 ryubing-shader-msl = {path = "../ryubing-shader-msl"}
 ryubing-texture = {path = "../ryubing-texture"}
 ryubing-index = { path = "../ryubing-index" }
+ryubing-sampled = { path = "../ryubing-sampled" }
