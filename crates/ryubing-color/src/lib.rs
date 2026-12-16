@@ -213,7 +213,106 @@ pub struct ThreeD {
     last: Option<ClearOutcome>,
 }
 
+/// Checked single-attachment state shared by CPU clears and native drawing.
+/// The pitch is implicit for block-linear images. Color masks are RGBA bits
+/// in channel order, independent of the texture's byte order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorTarget {
+    pub base: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: bool,
+    pub gob_y: Option<usize>,
+    pub write_mask: u8,
+    /// Top-left origin followed by size, in guest pixels.
+    pub scissor: [u32; 4],
+}
+
 impl ThreeD {
+    /// Translate the draw state separately from Clear, which has its own
+    /// target selection and component mask. Masked or empty draws are no-ops.
+    pub fn draw_target(&self) -> Result<Option<ColorTarget>> {
+        let s = &self.state;
+        match s.render_condition() {
+            0 => return Ok(None),
+            1 => {}
+            _ => return Err(Error::Unsupported("conditional rendering")),
+        }
+        if s.get(RASTERIZE_ENABLE) & 1 == 0 {
+            return Ok(None);
+        }
+        if s.get(RT_MSAA_MODE) != 0
+            || s.get(MULTISAMPLE_ENABLE) & 1 != 0
+            || s.get(MULTISAMPLE_CONTROL) != 0
+            || s.get(Y_CONTROL) != 0
+        {
+            return Err(Error::Unsupported("multisampling or Y control"));
+        }
+        let control = s.get(RT_CONTROL);
+        if control & 15 != 1 {
+            return Err(Error::Unsupported("multiple color targets"));
+        }
+        let target = (control >> 4) & 7;
+        // StateUpdater selects the physical attachment by permutation, but
+        // color masks follow the shader output index. Output 0 always reads
+        // mask 0, with or without sharing.
+        let raw_mask = s.get(RT_COLOR_MASK);
+        let write_mask = (0..4).fold(0, |m, i| m | (((raw_mask >> (i * 4)) & 1) as u8) << i);
+        if write_mask == 0 {
+            return Ok(None);
+        }
+        let descriptor = RT_COLOR + target * RT_STRIDE;
+        let bgra = match s.get(descriptor + rt::FORMAT) {
+            RGBA8_UNORM => false,
+            BGRA8_UNORM => true,
+            _ => return Err(Error::Unsupported("draw target format")),
+        };
+        let surface = Surface::decode(s, descriptor, 4)?;
+        if surface.width > 8192
+            || surface.height > 8192
+            || surface.width * surface.height * 4 > self.limit
+        {
+            return Err(Error::Size);
+        }
+        let gob_y = match surface.layout {
+            Layout::Pitch(_) => None,
+            Layout::Block { bh, .. } => Some(bh as usize),
+        };
+        let clip = |screen: u32, pair: u32, limit: u64| -> Result<Range<u64>> {
+            let lo = u64::from(screen & 0xffff);
+            let mut start = lo.min(limit);
+            let mut end = (lo + u64::from(screen >> 16)).min(limit);
+            if s.get(SCISSOR_ENABLE) & 1 != 0 {
+                let a = u64::from(pair & 0xffff);
+                let b = u64::from(pair >> 16);
+                if a > b {
+                    return Err(Error::Bounds);
+                }
+                start = start.max(a);
+                end = end.min(b);
+            }
+            Ok(start..end)
+        };
+        let x = clip(s.get(SCREEN_X), s.get(SCISSOR_X), surface.width)?;
+        let y = clip(s.get(SCREEN_Y), s.get(SCISSOR_Y), surface.height)?;
+        if x.is_empty() || y.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ColorTarget {
+            base: surface.base,
+            width: surface.width as u32,
+            height: surface.height as u32,
+            write_mask,
+            bgra,
+            gob_y,
+            scissor: [
+                x.start as u32,
+                y.start as u32,
+                (x.end - x.start) as u32,
+                (y.end - y.start) as u32,
+            ],
+        }))
+    }
     /// Limit per clear in clipped pixel bytes, and per upload including
     /// four-byte row padding. Only the upload staging buffer allocates.
     ///
@@ -736,6 +835,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn draw_state_selects_the_attachment_mask_and_true_clip_intersection() {
+        let mut g = ThreeD::new(1 << 22);
+        let mut ram = Ram::new();
+        let rt = RT_COLOR + RT_STRIDE;
+        for (p, v) in [
+            (RASTERIZE_ENABLE, 1),
+            (rt + rt::LOW, 0x1000),
+            (rt + rt::WIDTH_OR_STRIDE, 16),
+            (rt + rt::HEIGHT, 8),
+            (rt + rt::DEPTH, 1),
+            (rt + rt::FORMAT, BGRA8_UNORM),
+            (rt + rt::LAYOUT, 0x20),
+            (RT_CONTROL, 0x11),
+            (RT_COLOR_MASK, 0x1010),
+            (RT_COLOR_MASK + 4, 0x1111),
+            (SCISSOR_ENABLE, 1),
+            (SCISSOR_X, (13 << 16) | 5),
+            (SCISSOR_Y, (7 << 16) | 1),
+            (SCREEN_X, (6 << 16) | 2),
+            (SCREEN_Y, 8 << 16),
+        ] {
+            g.write(p, v, &mut ram).unwrap();
+        }
+        let t = g.draw_target().unwrap().unwrap();
+        assert_eq!(t.base, 0x1000);
+        assert!(t.bgra);
+        assert_eq!(t.gob_y, Some(4));
+        assert_eq!(t.write_mask, 0b1010);
+        assert_eq!(t.scissor, [5, 1, 3, 6]);
+        g.write(MASK_SHARED, 1, &mut ram).unwrap();
+        assert_eq!(g.draw_target().unwrap().unwrap().write_mask, 0b1010);
+        g.write(RT_COLOR_MASK, 0, &mut ram).unwrap();
+        assert!(g.draw_target().unwrap().is_none());
+        g.write(RT_CONTROL, 2, &mut ram).unwrap();
+        assert!(g.draw_target().is_err());
+    }
     #[test]
     fn pitch_mask_and_custom_scissor() {
         let mut g = ThreeD::new(24);
