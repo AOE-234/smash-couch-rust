@@ -1,49 +1,39 @@
-//! A display link belongs to the player only. The UI samples a coalesced
-//! flag so an inactive or paused program never accumulates refresh messages.
+//! Main-thread NSScreen sampling from DisplayRefreshSampler. Display
+//! callbacks are owned solely by the Metal renderer, not the guest timer.
 use super::Desktop;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
-use objc2_foundation::{NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSRunLoop};
-use objc2_quartz_core::CADisplayLink;
-use std::cell::Cell;
+use objc2_app_kit::NSWindowStyleMask;
+use objc2_foundation::{NSNumber, ns_string};
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind=MainThreadOnly]
-    #[ivars=Cell<bool>]
-    #[name="CouchMonitorRefresh"]
-    struct Monitor;
-    unsafe impl NSObjectProtocol for Monitor{}
-    impl Monitor{
-        #[unsafe(method(couchRefresh:))]
-        fn refresh(&self,_link:&CADisplayLink){self.ivars().set(true);}
-    }
-);
-
-pub struct Refresh {
-    monitor: Retained<Monitor>,
-    link: Retained<CADisplayLink>,
+#[derive(Clone, Copy)]
+pub struct ScreenTiming {
+    pub id: u32,
+    pub full_screen: bool,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub granularity: f64,
 }
 
-impl Refresh {
-    pub fn new(d: &Desktop) -> Self {
-        let obj = Monitor::alloc(d.main).set_ivars(Cell::new(false));
-        // SAFETY: The selector signature appears above. The mark is accessed
-        // only from the main run loop, and both objects outlive the callback.
-        unsafe {
-            let monitor: Retained<Monitor> = msg_send![super(obj), init];
-            let link = d
-                .window
-                .displayLinkWithTarget_selector(&monitor, sel!(couchRefresh:));
-            link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSDefaultRunLoopMode);
-            Self { monitor, link }
+impl Desktop {
+    pub fn screen_timing(&self) -> Option<ScreenTiming> {
+        let screen = self.window.screen()?;
+        // The newer direct display ID property needs macOS 26. The device
+        // dictionary also works on the original macOS 14 deployment target.
+        let number = screen
+            .deviceDescription()
+            .objectForKey(ns_string!("NSScreenNumber"))?;
+        let id = number.downcast_ref::<NSNumber>()?.unsignedIntValue();
+        if id == 0 {
+            return None;
         }
-    }
-    pub fn take(&self) -> bool {
-        self.monitor.ivars().replace(false)
-    }
-}
-impl Drop for Refresh {
-    fn drop(&mut self) {
-        self.link.invalidate()
+        Some(ScreenTiming {
+            id,
+            full_screen: self
+                .window
+                .styleMask()
+                .contains(NSWindowStyleMask::FullScreen),
+            minimum: screen.minimumRefreshInterval(),
+            maximum: screen.maximumRefreshInterval(),
+            granularity: screen.displayUpdateGranularity(),
+        })
     }
 }

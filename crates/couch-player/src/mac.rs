@@ -40,18 +40,23 @@ pub fn run(launch: Launch) -> Result<()> {
         if fullscreen {
             window.toggle_full_screen();
         }
-        let refresh = couch_window::Refresh::new(&window);
+        let mut clock = ryubing_metal::pacing::Composer::default();
         let mut screen: Option<screen::Screen> = None;
         let mut foreground = true;
         let mut last_close_status = None;
         let mut sound: Option<ryubing_audio_mac::Output> = None;
         let mut stream = None;
         while autoreleasepool(|_| -> Result<bool> {
-            player
-                .process
-                .advance_clock(super::counter(player.start.elapsed()));
-            if refresh.take() {
-                player.process.display_refresh()
+            let elapsed = player.start.elapsed();
+            player.process.advance_clock(super::counter(elapsed));
+            let visible = window.can_draw();
+            if let Some(output) = screen.as_mut() {
+                output.observe(&window, &mut player.process, visible);
+            }
+            if clock.tick(elapsed, |left| {
+                screen.as_ref().map_or(0, |output| output.correction(left))
+            }) {
+                player.process.display_refresh();
             }
             if foreground != window.is_front() {
                 foreground = window.is_front();
@@ -77,9 +82,8 @@ pub fn run(launch: Launch) -> Result<()> {
                     })?;
                 }
             }
-            let visible = window.can_draw();
             let ready = if let Some(output) = screen.as_mut() {
-                output.ready(&mut player.process, visible)?
+                visible && output.ready()?
             } else {
                 visible
             };
@@ -88,7 +92,7 @@ pub fn run(launch: Launch) -> Result<()> {
                     screen = Some(screen::Screen::open(&window, player.start)?);
                 }
                 if let Some(output) = screen.as_mut() {
-                    output.present(&picture)?;
+                    output.present(&picture, &window)?;
                 }
             }
             if let Some(started) = player.exit_requested {
@@ -102,7 +106,9 @@ pub fn run(launch: Launch) -> Result<()> {
                     last_close_status = Some(slow);
                 }
             }
-            window.events(delay);
+            // A sleeping guest can still wait on a display event. Wake for
+            // the next guest tick even on a hidden or high-refresh screen.
+            window.events(delay.min(clock.until_next(player.start.elapsed())));
             while let Some(tag) = window.click() {
                 if matches!(tag, QUIT | ESCAPE) {
                     if player

@@ -92,6 +92,7 @@ pub struct Pacing {
     previous_target: f64,
     sequence: u64,
     first_valid: u64,
+    received: u64,
     enabled: bool,
 }
 
@@ -151,11 +152,19 @@ impl Pacing {
 
     pub fn feedback(&mut self, sequence: u64, shown: f64, now: f64) {
         if self.enabled
+            && sequence != 0
             && sequence >= self.first_valid
             && sequence <= self.sequence
             && now.is_finite()
             && now > 0.
         {
+            // Match the grid's 64-entry history, including out-of-order receipts.
+            // A duplicate handler cannot supply extra evidence or reapply a miss.
+            let offset = self.sequence - sequence;
+            if offset >= u64::BITS.into() || self.received & (1 << offset) != 0 {
+                return;
+            }
+            self.received |= 1 << offset;
             self.grid.presented(sequence, shown, now);
             if !self.grid.usable(now) {
                 self.alignment = None;
@@ -181,6 +190,7 @@ impl Pacing {
         }
         let choice = self.grid.choose(now, self.previous_target);
         self.sequence = self.sequence.saturating_add(1);
+        self.received <<= 1;
         let refresh = choice.map(|x| x.0);
         self.grid.record(self.sequence, refresh.unwrap_or(0.));
         self.alignment = refresh.map(|_| Alignment {

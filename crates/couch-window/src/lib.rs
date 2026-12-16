@@ -15,7 +15,7 @@ use objc2_foundation::{
     NSString, NSURL,
 };
 use objc2_uniform_type_identifiers::UTType;
-pub use refresh::Refresh;
+pub use refresh::ScreenTiming;
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf, time::Duration};
 
 pub const QUIT: isize = -1;

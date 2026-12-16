@@ -377,15 +377,17 @@ impl Commands {
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
         encoder.endEncoding();
+        let target: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+        let expected = target.drawableID();
         let receipt = RcBlock::new(move |value: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: The system supplies a live drawable for this callback.
-            // A skipped presentation has timestamp zero and is not reported.
-            let t = unsafe { value.as_ref() }.presentedTime();
-            if t.is_finite() && t > 0. {
-                report(t)
+            // A zero timestamp counts as skipped for the timing model.
+            // Only the main thread can add a verified time to guest history.
+            let shown = unsafe { value.as_ref() };
+            if shown.drawableID() == expected {
+                report(shown.presentedTime());
             }
         });
-        let target: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         // SAFETY: Metal copies the typed block. It captures a thread-safe
         // sender and identifiers only. It never borrows the screen or guest.
         unsafe {

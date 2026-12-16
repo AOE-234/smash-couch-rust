@@ -103,7 +103,8 @@ fn screen_change_resize_and_unsynchronised_images_forget_old_timestamps() {
     assert_eq!(p.correction(11.04, Duration::from_millis(15)), 0);
     let newer = p.plan(11.05, 1).unwrap();
     p.feedback(newer.sequence, 0., 11.06);
-    p.feedback(newer.sequence, f64::NAN, 11.07);
+    let broken = p.plan(11.065, 1).unwrap();
+    p.feedback(broken.sequence, f64::NAN, 11.07);
     assert_eq!((p.statistics().skipped, p.statistics().invalid), (1, 1));
     assert_eq!(p.take_margin_percentiles(), None);
     assert!(
@@ -344,4 +345,25 @@ fn grid_matches_63000_original_choices_including_slow_and_invalid_receipts() {
         assert_eq!(out.0, expected, "scenario {s} {:?}", g.stats);
     }
     assert_eq!(selected, 29167);
+}
+
+#[test]
+fn reordered_callbacks_count_once_and_overwritten_slots_cannot_create_evidence() {
+    let mut p = Pacing::default();
+    p.sample(Some(display(120.)), 10.);
+    let first = p.plan(10., 1).unwrap().sequence;
+    let second = p.plan(10.01, 1).unwrap().sequence;
+    p.feedback(second, 10. + FRAME, 10.02);
+    p.feedback(first, 10., 10.02);
+    p.feedback(second, 10. + FRAME, 10.02);
+    assert_eq!(p.plan(10.03, 1).unwrap().refresh, None);
+    let stale = p.plan(10.04, 1).unwrap().sequence;
+    for _ in 0..64 {
+        p.plan(10.05, 1).unwrap();
+    }
+    p.feedback(stale, 10. + 2. * FRAME, 10.06);
+    let fresh = p.plan(10.06, 1).unwrap();
+    assert!(fresh.refresh.is_none());
+    p.feedback(fresh.sequence, 10. + 4. * FRAME, 10.07);
+    assert!(p.plan(10.08, 1).unwrap().refresh.is_some());
 }
