@@ -16,7 +16,7 @@
 
 ## Software results
 
-On December 16, 2026, all **716 tests passed** at [this source revision](https://github.com/AOE-234/smash-couch-rust/tree/17bbdc1f07b5069d60c4ef6561c95dc9d97b4bbc). The full workspace ran one job and one test thread at a time. No tests were ignored. Formatting and Clippy checks also passed. Newer revisions can have a different test count.
+On December 16, 2026, all **720 tests passed** at [this source revision](https://github.com/AOE-234/smash-couch-rust/tree/dd451dea447094ece3e7c44dffa72d2d87a688d5). The full workspace ran one job and one test thread at a time. No tests were ignored. Formatting and Clippy checks also passed. Newer revisions can have a different test count.
 
 - The [player sample](../crates/couch-player/src/check.rs) has four deliberate failure cases. They change a sound sample, skip a controller write, miss the second pass or run an endless loop. Each case stops without reporting success.
 - The [picture sample](../crates/ryubing-horizon/src/display_sample.rs) sends two 4 by 2 pictures through the same slot. The guest changes one pixel and waits two display ticks for the second picture. The checks reject a wrong pixel or missing picture. [Separate tests](../crates/ryubing-horizon/tests/display.rs) verify the time recorded for each frame and reject a format the player doesn’t know.
@@ -27,6 +27,7 @@ On December 16, 2026, all **716 tests passed** at [this source revision](https:/
 - The [graphics checks](../crates/ryubing-horizon/src/gpu.rs) change the picture and two sets of drawing values while keeping the same addresses and program. They also check that a failed draw leaves the original picture alone.
 - The [compressed image checks](../crates/ryubing-texture/src/bc/tests.rs) cover transparency, clipped blocks, signed colors and damaged input. An additional comparison used Ryubing 59.0.0 to decode 77 generated images across seven formats. All 1,249,794 visible image bytes matched. The [draw checks](../crates/ryubing-draw/src/bindings.rs) also change one block or the color settings at the same address. These checks run in memory. They do not establish what Metal displays.
 - All 6,489,600 compressed bytes matched the original layout converter for 912 synthetic images across [19 formats](../crates/ryubing-sampled/src/blocks.rs), eight sizes and six tiling heights. These bytes are the input for a Metal upload. The samples did not run on a graphics device.
+- For 522 combinations across 20 instruction forms, the [graphics translator](../crates/ryubing-shader-msl/src/float.rs) produced the expected expressions using fields read from the original decoder. The comparison checks which calculations are requested. The generated Metal code still needs to be compiled and tried on a device.
 - The 800-byte [paused task record](../crates/ryubing-horizon/src/supervisor/threads.rs) follows the size and field offsets measured in the original 59.0.0 player. [Tests](../crates/ryubing-horizon/src/scheduling.rs) cover a pause that overlaps a timer, different virtual cores and refusing an incomplete destination without changing its contents.
 
 ## Checklist for a hands-on trial
