@@ -44,6 +44,67 @@ pub struct Executable {
     pub mod0_offset: Option<u32>,
     pub kip: Option<KipInfo>,
 }
+/// Read the three NSO descriptors without decompressing program data.
+/// The startup check and the full reader use the same offsets and flags.
+#[derive(Clone, Copy)]
+struct NsoSection {
+    file: usize,
+    memory: u32,
+    size: u32,
+    encoded: u32,
+}
+
+fn nso_section(header: &[u8], i: usize) -> Result<NsoSection> {
+    let row = 0x10 + i * 16;
+    let size = u32le(header, row + 8)?;
+    let encoded = if u32le(header, 0xc)? & (1 << i) != 0 {
+        u32le(header, 0x60 + i * 4)?
+    } else {
+        size
+    };
+    Ok(NsoSection {
+        file: u32le(header, row)? as usize,
+        memory: u32le(header, row + 4)?,
+        size,
+        encoded,
+    })
+}
+
+pub(crate) fn inspect_nso(header: &[u8; 256], length: u64) -> Result<()> {
+    if &header[..4] != b"NSO0" || length < 256 {
+        return Err(Error::Invalid("program header"));
+    }
+    let module_name_size = u32le(header, 0x2c)?;
+    if module_name_size != 0 {
+        let name = u32le(header, 0x1c)?;
+        if name < 256 || u64::from(name) + u64::from(module_name_size) > length {
+            return Err(Error::Invalid("module name offset"));
+        }
+    }
+    let mut ranges = [0..0, 0..0, 0..0];
+    let mut memory_end = 0;
+    for i in 0..3 {
+        let part = nso_section(header, i)?;
+        if part.size == 0 {
+            if i == 0 || part.encoded != 0 {
+                return Err(Error::Invalid("program section"));
+            }
+            continue;
+        }
+        let file = part.file as u64;
+        let end = file + u64::from(part.encoded);
+        if file < 256 || part.encoded == 0 || end > length || part.memory < memory_end {
+            return Err(Error::Invalid("program section"));
+        }
+        memory_end = part.memory.checked_add(part.size).ok_or(FORMAT)?;
+        if ranges[..i].iter().any(|r| r.start < end && file < r.end) {
+            return Err(Error::Invalid("overlapping segments"));
+        }
+        ranges[i] = file..end;
+    }
+    Ok(())
+}
+
 impl Executable {
     pub fn parse(data: &[u8]) -> Result<Self> {
         Self::parse_limited(data, MAX_MODULE)
@@ -95,14 +156,8 @@ impl Executable {
                     (p as usize, p, n, n)
                 }
                 Kind::Nso => {
-                    let r = 0x10 + i * 16;
-                    let n = u32le(data, r + 8)?;
-                    let m = if compressed {
-                        u32le(data, 0x60 + i * 4)?
-                    } else {
-                        n
-                    };
-                    (u32le(data, r)? as usize, u32le(data, r + 4)?, n, m)
+                    let part = nso_section(data, i)?;
+                    (part.file, part.memory, part.size, part.encoded)
                 }
                 Kind::Kip => {
                     let r = 0x20 + i * 16;

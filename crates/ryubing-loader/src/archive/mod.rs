@@ -175,18 +175,9 @@ impl ArchiveSet {
     pub fn inspect_game(self, stream: &mut (impl Read + Seek)) -> Result<GameInfo> {
         let mut code = self.code.bind(&mut *stream);
         let dir = Partition::open(&mut code)?;
-        if dir.get("main").is_none() {
-            return Err(Error::Invalid("main program"));
-        }
-        let entry = dir
-            .get("main.npdm")
-            .ok_or(Error::Invalid("program settings"))?;
-        let meta = crate::ProcessMetadata::parse(&entry.read_bounded(&mut code, 0x40000)?)?;
+        let meta = dir.inspect_program(&mut code)?;
         if meta.title_id != self.program_id {
             return Err(Error::Invalid("program identity"));
-        }
-        if !meta.is_64_bit() {
-            return Err(Error::Unsupported);
         }
         let control = self
             .control

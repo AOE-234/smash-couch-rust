@@ -439,3 +439,50 @@ fn an_altered_title_block_cannot_supply_ui_text() {
         Err(Error::Integrity("game data block"))
     ));
 }
+
+#[test]
+fn the_file_check_reads_the_main_header_and_rejects_impossible_layouts() {
+    let mut plain = Cursor::new(directory());
+    let partition = Partition::open(&mut plain).unwrap();
+    let base = partition.get("main").unwrap().offset() as usize;
+    let metadata = partition.inspect_program(&mut plain).unwrap();
+    assert_eq!(metadata.title_id, ID);
+    assert_eq!(plain.position(), (base + 256) as u64);
+    for (at, value) in [
+        (0, 1),
+        (0x10, 0xf0),
+        (0x18, 0),
+        (0x18, 5),
+        (0x14, u32::MAX),
+        (0xc, 1),
+    ] {
+        let mut b = directory();
+        put32(&mut b, base + at, value);
+        assert!(
+            partition.inspect_program(&mut Cursor::new(b)).is_err(),
+            "header field {at:x}"
+        );
+    }
+    // Both sections would claim the first four stored bytes.
+    let mut b = directory();
+    put32(&mut b, base + 0x20, 0x100);
+    put32(&mut b, base + 0x28, 4);
+    assert!(matches!(
+        partition.inspect_program(&mut Cursor::new(b)),
+        Err(Error::Invalid("overlapping segments"))
+    ));
+}
+
+#[test]
+fn header_check_uses_the_stored_length_of_compressed_code() {
+    let mut b = directory();
+    let mut source = Cursor::new(&b);
+    let p = Partition::open(&mut source).unwrap();
+    let offset = p.get("main").unwrap().offset() as usize;
+    put32(&mut b, offset + 0xc, 1);
+    put32(&mut b, offset + 0x18, 128);
+    put32(&mut b, offset + 0x60, 4);
+    // The header can be read, but the four bytes are not valid compressed code.
+    assert!(p.inspect_program(&mut Cursor::new(&b)).is_ok());
+    assert!(ProcessImage::package(&mut Cursor::new(&b)).is_err());
+}

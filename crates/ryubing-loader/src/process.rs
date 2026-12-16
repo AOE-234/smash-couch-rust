@@ -105,6 +105,30 @@ fn sub(data: &[u8], row: usize) -> Result<&[u8]> {
         u32le(data, row + 4)? as usize,
     )
 }
+impl Partition {
+    /// Read process settings and the fixed main header only. This cannot
+    /// establish that the program will run or verify unused program data.
+    pub fn inspect_program(&self, stream: &mut (impl Read + Seek)) -> Result<ProcessMetadata> {
+        if self.has_archives() {
+            return Err(Error::GameArchives);
+        }
+        let entry = self
+            .get("main.npdm")
+            .ok_or(Error::Invalid("program settings"))?;
+        entry.verify_region(stream)?;
+        let metadata = ProcessMetadata::parse(&entry.read_bounded(stream, 0x40000)?)?;
+        if !metadata.is_64_bit() {
+            return Err(Error::Unsupported);
+        }
+        let main = self.get("main").ok_or(Error::Invalid("main program"))?;
+        main.verify_region(stream)?;
+        let mut header = [0; 256];
+        main.read_at(stream, 0, &mut header)?;
+        crate::executable::inspect_nso(&header, main.size())?;
+        Ok(metadata)
+    }
+}
+
 #[derive(Debug)]
 pub struct ProcessImage {
     pub assets: crate::Assets,
