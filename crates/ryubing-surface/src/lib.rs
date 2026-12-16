@@ -639,7 +639,7 @@ impl Frame {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Slot {
     buffer: Option<GraphicBuffer>,
     state: State,
@@ -664,7 +664,7 @@ impl Slot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BufferQueue {
     slots: [Slot; NUM_SLOTS],
     pending: VecDeque<Frame>,
@@ -754,6 +754,25 @@ impl BufferQueue {
     }
     pub fn state(&self, i: usize) -> Result<State> {
         Ok(self.slot(i)?.state)
+    }
+    pub fn front(&self) -> Option<&Frame> {
+        self.pending.front()
+    }
+    /// A bit transitions to one after a cancellation, replacement or
+    /// consumer release. Track these transitions independently of scanout.
+    pub fn free_mask(&self) -> u64 {
+        self.slots.iter().enumerate().fold(0, |mask, (i, s)| {
+            mask | (u64::from(s.state == State::Free) << i)
+        })
+    }
+    pub fn backing_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.buffer.as_ref())
+            .map(|b| {
+                let h = b.primary().nv_map_handle;
+                if h != 0 { h } else { b.nv().nv_map_id }
+            })
     }
     pub fn pending(&self) -> usize {
         self.pending.len()
@@ -1003,6 +1022,7 @@ impl BufferQueue {
     }
     pub fn queue(&mut self, i: usize, input: QueueInput, now_ns: i64) -> Result<QueueOutput> {
         input.validate_flags()?;
+        check((0..=4).contains(&input.swap_interval))?;
         let s = self.owned(i, State::Dequeued)?;
         check(s.requested)?;
         let b = s.buffer.as_ref().ok_or(Error::NoMemory)?;
@@ -1116,6 +1136,27 @@ impl BufferQueue {
             h.presentation_time = ns;
         }
         Ok(())
+    }
+    /// Presentation can be confirmed after the producer has reused the slot.
+    /// Only the matching history record can be updated in that case.
+    pub fn record_presented(&mut self, id: FrameId, ns: i64) {
+        if ns <= 0 || id.number == 0 {
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(id.slot)
+            && slot.number == id.number
+            && slot.presentation_time == 0
+        {
+            slot.presentation_time = ns;
+        }
+        if let Some(info) = self
+            .history
+            .iter_mut()
+            .find(|h| h.frame_number == id.number)
+            && info.presentation_time == 0
+        {
+            info.presentation_time = ns;
+        }
     }
     pub fn slot_info(&self, i: usize) -> Result<BufferInfo> {
         let s = self.slot(i)?;
@@ -1288,6 +1329,29 @@ mod tests {
         assert_eq!(q.history(2).unwrap()[1].frame_number, 2);
     }
 
+    #[test]
+    fn a_late_display_receipt_cannot_stamp_the_next_picture() {
+        let mut q = queue_with(2);
+        let before = q.free_mask();
+        let i = q.dequeue(DequeueInput::default()).unwrap().slot;
+        assert_eq!(q.free_mask(), before & !(1 << i));
+        q.cancel(i, Fence::default()).unwrap();
+        assert_eq!(q.free_mask(), before);
+        assert_eq!(q.backing_ids().collect::<Vec<_>>(), [10, 11]);
+        submit(&mut q, false, 100);
+        let first = q.acquire(0).unwrap();
+        q.release(first.id, Fence::default()).unwrap();
+        q.record_presented(first.id, 120);
+        q.record_presented(first.id, 125);
+        assert_eq!(q.slot_info(first.id.slot).unwrap().presentation_time, 120);
+        for n in 1..=2 {
+            submit(&mut q, false, 150 + n);
+            let f = q.acquire(0).unwrap();
+            q.release(f.id, Fence::default()).unwrap();
+        }
+        q.record_presented(first.id, 300);
+        assert_eq!(q.slot_info(first.id.slot).unwrap().presentation_time, 0);
+    }
     #[test]
     fn drop_front_and_reset_same_handle() {
         let mut q = queue_with(2);

@@ -7,6 +7,7 @@ use ryubing_dma as dma;
 use ryubing_fifo::{self as fifo, Bus, Engine};
 use ryubing_nvmap::{Backing, Driver, GpfifoEntry};
 use ryubing_surface::{BufferQueue, Frame, Rect, transform};
+use ryubing_sync as sync;
 use ryubing_texture::Texture;
 
 const MAX_TRANSFER: usize = 32 * 1024 * 1024;
@@ -160,7 +161,26 @@ struct Devices<'a> {
     copy: &'a mut ryubing_twod::TwoD,
     color: &'a mut ryubing_color::ThreeD,
     inline: &'a mut Upload,
-    classes: &'a mut [u32; 8],
+    control: &'a mut sync::State,
+    points: &'a mut sync::Syncpoints,
+}
+fn sync_error(e: sync::Error) -> fifo::Error {
+    match e {
+        sync::Error::WouldBlock(_) => {
+            fifo::Error::Bus("A pending GPU wait needs asynchronous dispatch.")
+        }
+        _ => fifo::Error::Bus("The GPU synchronization command is unsupported or invalid."),
+    }
+}
+fn host_command(c: sync::Command) -> sync::Result<()> {
+    // This software path writes directly to the same checked guest pages.
+    // It never has outstanding draws or dirty host mirrors to flush.
+    match c {
+        sync::Command::SetShadowRamControl(mode) if mode != 2 => Err(sync::Error::Host(
+            "MME shadow recording or replay is unavailable.",
+        )),
+        _ => Ok(()),
+    }
 }
 fn convert(_: dma::Error) -> fifo::Error {
     fifo::Error::Bus("Invalid GPU transfer or unsupported memory layout.")
@@ -175,6 +195,7 @@ impl Bus for Devices<'_> {
                 .map_err(|_| fifo::Error::Bus("Unsupported 2D register.")),
             Engine::ThreeD => self.color.read(offset).map_err(convert),
             Engine::InlineToMemory => self.inline.read(offset).map_err(convert),
+            Engine::Fifo => self.control.read(offset).map_err(sync_error),
             _ => Err(fifo::Error::Bus("Unknown GPU read.")),
         }
     }
@@ -188,13 +209,10 @@ impl Bus for Devices<'_> {
                 .inline
                 .write(offset, value, &mut self.mmu)
                 .map_err(convert),
-            Engine::Fifo if offset == 0 => {
-                // Store the object class on the host. Dispatch still follows
-                // the fixed Ryubing DMA/inline subchannel assignment.
-                self.classes[0] = value;
-                Ok(())
-            }
-            Engine::Fifo if offset == 0x100 => Ok(()), // NoOperation
+            Engine::Fifo => self
+                .control
+                .write(offset, value, &mut self.mmu, self.points, &mut host_command)
+                .map_err(sync_error),
             Engine::ThreeD => self.color.write(offset, value, &mut self.mmu).map_err(|_| {
                 fifo::Error::Bus("The requested 3D operation or color target is unavailable.")
             }),
@@ -203,9 +221,6 @@ impl Bus for Devices<'_> {
                 .copy
                 .write(offset, value, &mut self.mmu)
                 .map_err(|_| fifo::Error::Bus("Unsupported 2D copy or surface layout.")),
-            _ => Err(fifo::Error::Bus(
-                "That FIFO synchronization command is not available.",
-            )),
         }
     }
     fn inline_data(&mut self, engine: Engine, words: &[u32]) -> fifo::Result<()> {
@@ -229,7 +244,7 @@ pub struct Channel {
     copy: ryubing_twod::TwoD,
     color: ryubing_color::ThreeD,
     inline: Upload,
-    classes: [u32; 8],
+    control: sync::State,
 }
 fn bytes(n: usize) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -245,7 +260,7 @@ impl Channel {
             color: ryubing_color::ThreeD::new(MAX_TRANSFER as u64),
             transfer: dma::Dma::new(MAX_TRANSFER as u64),
             inline: Upload::new(bytes(MAX_INLINE)?.into_boxed_slice()),
-            classes: [0; 8],
+            control: sync::State::new(),
         })
     }
     pub(crate) fn submit(
@@ -255,6 +270,7 @@ impl Channel {
         entry: GpfifoEntry,
         counter: u64,
         work: &mut Work,
+        points: &mut sync::Syncpoints,
     ) -> Result<()> {
         if entry.words() as usize > fifo::MAX_BATCH_WORDS {
             return Err(Error::Limit);
@@ -287,17 +303,28 @@ impl Channel {
             color: &mut self.color,
             copy: &mut self.copy,
             inline: &mut self.inline,
-            classes: &mut self.classes,
+            control: &mut self.control,
+            points,
         };
         self.processor
             .process_bounded(&mut bus, entry.gpu_address(), &words, &mut work.steps)?;
+        self.control
+            .create_pending_syncs(&mut host_command)
+            .map_err(sync_error)?;
         Ok(())
     }
 }
 
 /// A read-only copy detached from the queue slot. The guest can reuse its
 /// buffer after a successful copy, before a potentially slow drawable arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    pub(crate) binder: i32,
+    pub(crate) id: ryubing_surface::FrameId,
+}
 pub struct Scanout {
+    pub ticket: Ticket,
+    pub interval: i32,
     pub width: u32,
     pub height: u32,
     pub bgra: bool,
@@ -318,17 +345,17 @@ const RGBX: u64 = rgba(0xa53);
 const BGRA: u64 = rgba(0x0d1);
 
 impl Scanout {
-    fn capture(memory: &mut AddressSpace, driver: &Driver, frame: &Frame) -> Result<Self> {
+    fn capture(
+        memory: &mut AddressSpace,
+        driver: &Driver,
+        frame: &Frame,
+        binder: i32,
+    ) -> Result<Self> {
         let nv = frame.buffer.nv();
         let s = frame.primary();
         let flags = frame.input.transform;
         if nv.surfaces().len() != 1 || s.scan_format != 0 || flags & transform::ROTATE_90 != 0 {
             return Err(Error::Format);
-        }
-        // Never read an unfinished image. The first implementation supports
-        // CPU-complete buffers only, not deferred wait fences.
-        if !frame.input.fence.points().is_empty() {
-            return Err(Error::Unsupported);
         }
         let bgra = match s.color_format {
             RGBA | RGBX => false,
@@ -372,6 +399,11 @@ impl Scanout {
         let mut pixels = bytes(size)?;
         memory.read(at, &mut pixels).map_err(|_| Error::Memory)?;
         Ok(Self {
+            ticket: Ticket {
+                binder,
+                id: frame.id,
+            },
+            interval: frame.input.swap_interval,
             width,
             height,
             bgra,
@@ -385,14 +417,28 @@ impl Scanout {
     }
     pub fn take(
         queue: &mut BufferQueue,
+        binder: i32,
+        points: &sync::Syncpoints,
         driver: &Driver,
         memory: &mut AddressSpace,
     ) -> Result<Option<Self>> {
         if queue.pending() == 0 {
             return Ok(None);
         }
+        let front = queue.front().ok_or(Error::Queue)?;
+        for point in front.input.fence.points() {
+            if point.id == u32::MAX {
+                continue;
+            }
+            if !points
+                .reached(point.id, point.value)
+                .map_err(|_| Error::Queue)?
+            {
+                return Ok(None);
+            }
+        }
         let frame = queue.acquire(0).map_err(|_| Error::Queue)?;
-        let result = Self::capture(memory, driver, &frame);
+        let result = Self::capture(memory, driver, &frame, binder);
         // The queue is used synchronously. On error preserve the producer's
         // original fence and propagate the fault, never mark it signaled.
         let release = if result.is_err() {
@@ -566,12 +612,26 @@ mod tests {
             ..Work::default()
         };
         channel
-            .submit(&driver, &mut memory, entry, 0, &mut work)
+            .submit(
+                &driver,
+                &mut memory,
+                entry,
+                0,
+                &mut work,
+                &mut sync::Syncpoints::new(),
+            )
             .unwrap();
         assert_eq!(memory.bytes::<4>(2 * PAGE).unwrap(), [255, 128, 64, 255]);
         assert_eq!(memory.bytes::<4>(3 * PAGE).unwrap(), [255, 128, 64, 255]);
         assert!(matches!(
-            channel.submit(&driver, &mut memory, entry, 0, &mut work),
+            channel.submit(
+                &driver,
+                &mut memory,
+                entry,
+                0,
+                &mut work,
+                &mut sync::Syncpoints::new()
+            ),
             Err(Error::Fifo(fifo::Error::InstructionLimit))
         ));
     }

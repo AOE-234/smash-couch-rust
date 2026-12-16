@@ -671,6 +671,7 @@ dependencies = [
  "ryubing-nvdrv",
  "ryubing-nvmap",
  "ryubing-surface",
+ "ryubing-sync",
  "ryubing-texture",
  "ryubing-twod",
  "thiserror",
@@ -693,6 +694,7 @@ dependencies = [
 name = "ryubing-metal"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
@@ -720,6 +722,13 @@ version = "0.1.0"
 [[package]]
 name = "ryubing-surface"
 version = "0.1.0"
+
+[[package]]
+name = "ryubing-sync"
+version = "0.1.0"
+dependencies = [
+ "ryubing-dma",
+]
 
 [[package]]
 name = "ryubing-texture"

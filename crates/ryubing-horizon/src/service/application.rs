@@ -139,17 +139,33 @@ impl Services {
         let room = call.capacity(0, vi::MAX_PARCEL_SIZE)?;
         let ns = (u128::from(call.counter) * 1_000_000_000 / u128::from(COUNTER_HZ))
             .min(i64::MAX as u128) as i64;
-        let result = self.applet.host.display.dispatch(
-            service,
-            cmd,
-            call.inline(n)?,
-            input.as_deref(),
-            room,
-            ns,
-        );
+        // Stage producer operations. A bad guest handle must not replace a
+        // live layer, free its backing or make a slot look available.
+        let mut proposed = self.applet.host.display.clone();
+        let before = proposed.queue().map_or(0, |q| q.free_mask());
+        let result = proposed.dispatch(service, cmd, call.inline(n)?, input.as_deref(), room, ns);
         if result.failure.is_some() {
             return Err(Error::Service("display", cmd));
         }
+        let after = proposed.queue().map_or(0, |q| q.free_mask());
+        let ids: Vec<_> = proposed
+            .queue()
+            .into_iter()
+            .flat_map(|q| q.backing_ids())
+            .collect();
+        if self
+            .video
+            .device
+            .set_display_objects(&ids, |b| crate::gpu::authorized(call.memory, b))
+            .is_err()
+        {
+            return Ok(Answer {
+                code: vi::result::INVALID_ARGUMENTS,
+                ..Default::default()
+            });
+        }
+        self.applet.host.display = proposed;
+        self.applet.host.buffer_free |= (after & !before) != 0;
         call.put(0, &result.output)?;
         let child = match (result.service, result.event) {
             (Some(s), None) => Some(Object::Channel(Service::Display(s))),
@@ -184,6 +200,7 @@ impl Process {
         Ok(())
     }
     pub fn display_refresh(&mut self) {
+        self.services.video.refreshes = self.services.video.refreshes.saturating_add(1);
         self.services.applet.host.vsync = true;
         self.poll_waits();
     }

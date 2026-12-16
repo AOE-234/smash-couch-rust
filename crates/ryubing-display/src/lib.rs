@@ -369,7 +369,7 @@ pub enum GrantError {
 
 /// Keep original opaque vendor bytes. GraphicBuffer has a checked parser but
 /// no lossless serializer, and its private fields omit reserved wire bytes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct GraphicBytes {
     raw: Box<[u8; GRAPHIC_SIZE]>,
     preallocated: bool,
@@ -421,7 +421,7 @@ fn read_graphic(parcel: &mut Parcel<'_>, preallocated: bool) -> Checked<Option<I
     }))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Layer {
     id: u64,
     binder_id: i32,
@@ -778,7 +778,7 @@ fn dequeue_flags(value: Dequeued) -> i32 {
 
 /// The parent creates one State for each authorized application context.
 /// It routes only service identifiers previously returned to that context.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct State {
     display_open: bool,
     vsync_retrieved: bool,

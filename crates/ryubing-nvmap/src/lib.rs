@@ -291,6 +291,7 @@ fn overlap_end<T: Interval>(table: &BTreeMap<u64, T>, start: u64, limit: u64) ->
 pub struct Driver {
     last_id: Handle,
     objects: BTreeMap<Handle, Object>,
+    display_owners: std::collections::BTreeSet<Handle>,
     reservations: BTreeMap<u64, Reservation>,
     mappings: BTreeMap<u64, Mapping>,
     // Sparse kind changes within a mapping, keyed by GPU VA.
@@ -400,7 +401,10 @@ impl Driver {
     /// Imported references have the same handle as the original.
     pub fn free(&mut self, handle: Handle) -> Result<FreeInfo> {
         let object = self.object(handle)?;
-        if object.refs > 1 {
+        if object.refs == 0 {
+            return Err(InvalidInput);
+        }
+        if object.refs > 1 || self.display_owners.contains(&handle) {
             self.objects.get_mut(&handle).ok_or(InvalidInput)?.refs -= 1;
             return Ok(FreeInfo {
                 address: 0,
@@ -419,6 +423,35 @@ impl Driver {
         })
     }
 
+    /// Display ownership is independent of references held by the
+    /// application. Sending a Free twice cannot release a compositor pin.
+    /// Replace the complete set after a successful slot transaction.
+    pub fn set_display_objects(
+        &mut self,
+        ids: &[Handle],
+        mut valid: impl FnMut(Backing) -> bool,
+    ) -> Result<()> {
+        if ids.len() > 64 {
+            return Err(InvalidSize);
+        }
+        let mut next = std::collections::BTreeSet::new();
+        for &id in ids {
+            if next.insert(id) {
+                let object = self.object(id)?;
+                let area = backing(id, object, 0, u64::from(object.size))?;
+                authorize(area, &mut valid)?;
+            }
+        }
+        for &id in self.display_owners.difference(&next) {
+            if self.objects.get(&id).is_some_and(|o| o.refs == 0)
+                && !self.mappings.values().any(|v| v.handle == id)
+            {
+                self.objects.remove(&id);
+            }
+        }
+        self.display_owners = next;
+        Ok(())
+    }
     fn collision(&self, start: u64, limit: u64) -> Option<u64> {
         overlap_end(&self.reservations, start, limit).max(overlap_end(&self.mappings, start, limit))
     }
@@ -640,6 +673,13 @@ impl Driver {
         self.kinds
             .retain(|&at, _| at < mapping.offset || at >= limit);
         self.mappings.remove(&mapping.offset);
+        let id = mapping.handle;
+        if self.objects.get(&id).is_some_and(|o| o.refs == 0)
+            && !self.display_owners.contains(&id)
+            && !self.mappings.values().any(|m| m.handle == id)
+        {
+            self.objects.remove(&id);
+        }
         Ok(())
     }
 
@@ -1182,6 +1222,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_program_cannot_free_the_displays_last_reference() {
+        let (mut d, id) = allocated(0x4000);
+        d.set_display_objects(&[id, id], valid).unwrap();
+        assert_eq!(d.free(id).unwrap().flags, NOT_FREED_YET);
+        assert_eq!(d.free(id), Err(InvalidInput));
+        assert_eq!(d.object_address(id, 32, 16, valid), Ok(CPU + 32));
+        assert!(d.set_display_objects(&[id + 4], valid).is_err());
+        assert_eq!(d.object_address(id, 0, 1, valid), Ok(CPU));
+        d.set_display_objects(&[], valid).unwrap();
+        assert_eq!(d.object(id), Err(InvalidInput));
+    }
     #[test]
     fn metadata_alone_cannot_grow_indefinitely() {
         let mut d = Driver::new();

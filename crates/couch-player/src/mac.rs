@@ -72,12 +72,18 @@ pub fn run(launch: Launch) -> Result<()> {
             } else {
                 sound = None;
             }
-            if window.window.isVisible()
+            let ready = if let Some(output) = screen.as_mut() {
+                output.ready(&mut player.process)?
+            } else {
+                true
+            };
+            if ready
+                && window.window.isVisible()
                 && !window.window.isMiniaturized()
                 && let Some(picture) = player.process.picture()?
             {
                 if screen.is_none() {
-                    screen = Some(screen::Screen::open(&window)?);
+                    screen = Some(screen::Screen::open(&window, player.start)?);
                 }
                 if let Some(output) = screen.as_mut() {
                     output.present(&picture)?;

@@ -1,6 +1,7 @@
 //! Native Metal implementation of the screen-copy path in MetalRenderer,
 //! Window, Pipeline and Blit.metal. No host graphics backend is substituted.
 use crate::{Crop, Error, Frame, Result};
+use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::NSString;
@@ -61,21 +62,34 @@ impl Device {
         }
         .ok_or(Error::Allocation)
     }
-    fn upload(&self, image: &Frame<'_>) -> Result<Object<dyn MTLTexture>> {
+    fn upload(
+        &self,
+        image: &Frame<'_>,
+        old: Option<Object<dyn MTLTexture>>,
+    ) -> Result<Object<dyn MTLTexture>> {
         let [w, h] = image.dimensions().map(|v| v as usize);
         let fmt = image.format().metal(self.supports_depth24())?;
-        // Frame::make permits only nonempty, single-plane, four-byte formats.
-        let desc = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                fmt, w, h, false,
-            )
+        // A recycled texture was removed from a completed command. Never
+        // replace pixels still being sampled by another command buffer.
+        let tex = if let Some(t) = old
+            && t.width() == w
+            && t.height() == h
+            && t.pixelFormat() == fmt
+        {
+            t
+        } else {
+            // SAFETY: Frame has nonzero, bounded 2D dimensions and a validated format.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    fmt, w, h, false,
+                )
+            };
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            self.native
+                .newTextureWithDescriptor(&desc)
+                .ok_or(Error::Allocation)?
         };
-        desc.setStorageMode(MTLStorageMode::Shared);
-        desc.setUsage(MTLTextureUsage::ShaderRead);
-        let tex = self
-            .native
-            .newTextureWithDescriptor(&desc)
-            .ok_or(Error::Allocation)?;
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: MTLSize {
@@ -122,7 +136,8 @@ pub struct Renderer {
     device: Device,
     layer: Retained<CAMetalLayer>,
     pipeline: Object<dyn MTLRenderPipelineState>,
-    in_flight: VecDeque<Command>,
+    in_flight: VecDeque<(Command, Object<dyn MTLTexture>)>,
+    spare: Vec<Object<dyn MTLTexture>>,
     _main: MainThreadMarker,
 }
 impl Renderer {
@@ -141,6 +156,7 @@ impl Renderer {
             layer,
             pipeline,
             in_flight: VecDeque::with_capacity(BUFFERED_FRAMES),
+            spare: Vec::with_capacity(BUFFERED_FRAMES),
             _main: main,
         };
         r.resize(size)?;
@@ -161,8 +177,8 @@ impl Renderer {
         self.layer.setDisplaySyncEnabled(enabled)
     }
     fn retire(&mut self, wait: bool) -> Result<()> {
-        while let Some(front) = self.in_flight.front() {
-            if wait || self.in_flight.len() >= BUFFERED_FRAMES {
+        while let Some((front, _)) = self.in_flight.front() {
+            if wait {
                 front.waitUntilCompleted()
             }
             let state = front.status();
@@ -173,19 +189,36 @@ impl Renderer {
             if state != MTLCommandBufferStatus::Completed {
                 break;
             }
-            self.in_flight.pop_front();
+            if let Some((_, texture)) = self.in_flight.pop_front() {
+                self.spare.push(texture);
+            }
         }
         Ok(())
+    }
+    pub fn ready(&mut self) -> Result<bool> {
+        self.retire(false)?;
+        Ok(self.in_flight.len() < BUFFERED_FRAMES)
+    }
+    /// Metal drawable timestamps use the Core Animation media clock.
+    pub fn media_time() -> f64 {
+        objc2_quartz_core::CACurrentMediaTime()
     }
     pub fn finish(&mut self) -> Result<()> {
         self.retire(true)
     }
     /// Schedule the supplied image for presentation. Commit is not evidence
     /// of a physical display refresh. The caller must separately verify it.
-    pub fn present(&mut self, image: &Frame<'_>, crop: Crop) -> Result<()> {
-        self.retire(false)?;
-        let source = self.device.upload(image)?;
+    pub fn present(
+        &mut self,
+        image: &Frame<'_>,
+        crop: Crop,
+        report: impl Fn(f64) + Send + Sync + 'static,
+    ) -> Result<()> {
+        if !self.ready()? {
+            return Err(Error::Drawable);
+        }
         let drawable = self.layer.nextDrawable().ok_or(Error::Drawable)?;
+        let source = self.device.upload(image, self.spare.pop())?;
         let destination = drawable.texture();
         let dst = [destination.width() as u32, destination.height() as u32];
         let plan = crop.plan(image.dimensions(), dst)?;
@@ -223,9 +256,23 @@ impl Renderer {
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
         encoder.endEncoding();
-        command.presentDrawable(ProtocolObject::from_ref(&*drawable));
+        let receipt = RcBlock::new(move |value: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            // SAFETY: The system supplies a live drawable for this callback.
+            // A skipped presentation has timestamp zero and is not reported.
+            let t = unsafe { value.as_ref() }.presentedTime();
+            if t.is_finite() && t > 0. {
+                report(t)
+            }
+        });
+        let target: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+        // SAFETY: Metal copies the typed block. It captures a thread-safe
+        // sender and identifiers only. It never borrows the screen or guest.
+        unsafe {
+            target.addPresentedHandler(RcBlock::as_ptr(&receipt));
+        }
+        command.presentDrawable(target);
         command.commit();
-        self.in_flight.push_back(command);
+        self.in_flight.push_back((command, source));
         Ok(())
     }
 }

@@ -11,7 +11,10 @@ use std::num::NonZeroU64;
 
 #[derive(Default)]
 pub(crate) struct Video {
-    device: nv::NvDrv,
+    pub(super) device: nv::NvDrv,
+    points: ryubing_sync::Syncpoints,
+    pub(super) refreshes: u64,
+    last_refresh: u64,
     channel: Option<Channel>,
 }
 struct Context<'a> {
@@ -21,6 +24,7 @@ struct Context<'a> {
     counter: u64,
     failure: Option<gpu::Error>,
     work: gpu::Work,
+    points: &'a mut ryubing_sync::Syncpoints,
 }
 impl nv::Host for Context<'_> {
     fn initialize(&mut self, size: u32) -> Nv<NonZeroU64> {
@@ -41,7 +45,14 @@ impl nv::Host for Context<'_> {
         }
         let channel = self.channel.as_mut().ok_or(NvResult::InvalidState)?;
         channel
-            .submit(driver, self.memory, entry, self.counter, &mut self.work)
+            .submit(
+                driver,
+                self.memory,
+                entry,
+                self.counter,
+                &mut self.work,
+                self.points,
+            )
             .map_err(|e| {
                 self.failure = Some(e);
                 NvResult::NotSupported
@@ -92,6 +103,7 @@ impl Services {
             counter: call.counter,
             failure: None,
             work: gpu::Work::default(),
+            points: &mut self.video.points,
         };
         let result = self
             .video
@@ -106,19 +118,78 @@ impl Services {
     }
 }
 
+fn due(input: &ryubing_surface::QueueInput, now_ns: u64, elapsed_refreshes: u64) -> bool {
+    if !input.auto_timestamp && input.timestamp > 0 && input.timestamp as u64 > now_ns {
+        return false;
+    }
+    input.swap_interval <= 0 || elapsed_refreshes >= input.swap_interval as u64
+}
+
 impl Process {
     pub fn picture(&mut self) -> Result<Option<Scanout>> {
         let host = &mut self.services.applet.host;
         if !host.active {
             return Ok(None);
         }
+        let Some(binder) = host.display.binder_id() else {
+            return Ok(None);
+        };
         let Some(queue) = host.display.queue_mut() else {
             return Ok(None);
         };
-        let frame = Scanout::take(queue, self.services.video.device.driver(), &mut self.memory)?;
+        let Some(front) = queue.front() else {
+            return Ok(None);
+        };
+        let now_ns = (u128::from(self.counter) * 1_000_000_000 / u128::from(crate::COUNTER_HZ))
+            .min(u64::MAX as u128) as u64;
+        let renderer = &mut self.services.video;
+        if !due(
+            &front.input,
+            now_ns,
+            renderer.refreshes.saturating_sub(renderer.last_refresh),
+        ) {
+            return Ok(None);
+        }
+        let frame = Scanout::take(
+            queue,
+            binder,
+            &renderer.points,
+            renderer.device.driver(),
+            &mut self.memory,
+        )?;
         if frame.is_some() {
-            host.buffer_free = true
+            renderer.last_refresh = renderer.refreshes;
+            host.buffer_free = true;
+            self.poll_waits();
         }
         Ok(frame)
+    }
+    pub fn record_presentation(&mut self, ticket: gpu::Ticket, ns: i64) {
+        let display = &mut self.services.applet.host.display;
+        if display.binder_id() == Some(ticket.binder)
+            && let Some(q) = display.queue_mut()
+        {
+            q.record_presented(ticket.id, ns);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn presentation_waits_for_both_the_timestamp_and_swap_interval() {
+        let mut q = ryubing_surface::QueueInput {
+            timestamp: 300,
+            swap_interval: 2,
+            ..Default::default()
+        };
+        assert!(!due(&q, 299, 3));
+        assert!(!due(&q, 300, 1));
+        assert!(due(&q, 300, 2));
+        q.auto_timestamp = true;
+        assert!(due(&q, 0, 2));
+        q.swap_interval = 0;
+        assert!(due(&q, 0, 0));
     }
 }

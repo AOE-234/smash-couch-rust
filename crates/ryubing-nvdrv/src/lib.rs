@@ -121,6 +121,15 @@ impl NvDrv {
 
     /// The same memory tables used by ioctl and submission.
     /// The parent must revalidate backing when performing scanout.
+    pub fn set_display_objects(
+        &mut self,
+        ids: &[u32],
+        valid: impl FnMut(Backing) -> bool,
+    ) -> Nv<()> {
+        self.driver
+            .set_display_objects(ids, valid)
+            .map_err(NvResult::from)
+    }
     pub fn driver(&self) -> &Driver {
         &self.driver
     }
