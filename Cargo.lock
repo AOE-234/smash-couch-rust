@@ -677,6 +677,7 @@ dependencies = [
  "ryubing-cpu-convert",
  "ryubing-cpu-float",
  "ryubing-cpu-packed",
+ "ryubing-cpu-saturate",
  "ryubing-cpu-transfers",
  "ryubing-cpu-vector",
 ]
@@ -691,6 +692,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ryubing-cpu-packed"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-cpu-saturate"
 version = "0.1.0"
 
 [[package]]
@@ -710,6 +715,10 @@ dependencies = [
 
 [[package]]
 name = "ryubing-dma"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-draw"
 version = "0.1.0"
 
 [[package]]

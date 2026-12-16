@@ -17,3 +17,4 @@ ryubing-cpu-vector = { path = "../ryubing-cpu-vector" }
 ryubing-cpu-float = {path = "../ryubing-cpu-float"}
 ryubing-cpu-packed = {path = "../ryubing-cpu-packed"}
 ryubing-cpu-convert = {path="../ryubing-cpu-convert"}
+ryubing-cpu-saturate = {path="../ryubing-cpu-saturate"}

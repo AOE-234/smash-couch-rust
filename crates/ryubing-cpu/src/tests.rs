@@ -755,3 +755,27 @@ fn conversions_and_packed_add_use_the_same_architectural_registers() {
     assert_eq!(cpu.x[2], cpu.x[0]);
     assert_eq!(cpu.vectors.v[5].to_le_bytes(), [3; 16]);
 }
+
+#[test]
+fn real_shift_encodings_preserve_sticky_saturation_across_dispatch() {
+    let mut ram = Ram::new();
+    // Independent arm64 assembler output for SQSHL V0.16B,V1.16B,#2,
+    // UQSHRN V2.8B,V3.8H,#8 and SQRSHL V4.4S,V5.4S,V6.4S.
+    for (i, op) in [0x4f0a7420, 0x2f089462, 0x4ea65ca4].into_iter().enumerate() {
+        ram.instruction(i * 4, op);
+    }
+    let mut cpu = Cpu::new();
+    cpu.fpsr = 0x10;
+    cpu.vectors.v[1] = u128::from_le_bytes([0x40; 16]);
+    cpu.vectors.v[2] = u128::MAX;
+    cpu.vectors.v[3] = 0x1234;
+    cpu.vectors.v[5] = 7;
+    cpu.vectors.v[6] = u32::MAX as u128;
+    for _ in 0..3 {
+        assert!(matches!(cpu.step(&mut ram), Outcome::Continue));
+    }
+    assert_eq!(cpu.vectors.v[0].to_le_bytes(), [127; 16]);
+    assert_eq!(cpu.vectors.v[2], 0x12);
+    assert_eq!(cpu.vectors.v[4], 4);
+    assert_eq!(cpu.fpsr, 0x0800_0010);
+}
