@@ -130,6 +130,7 @@ impl Controller {
 
     pub fn face_labels(&self) -> [&'static str; 4] {
         match (self.start, self.leave) {
+            (Some("Start"), Some("Home")) => ["B", "A", "Y", "X"],
             (Some("+"), Some("Home")) => ["A", "X", "B", "Y"],
             (Some("−"), Some("Capture")) => ["←", "↓", "↑", "→"],
             _ => self.family.face_labels(),

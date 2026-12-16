@@ -195,7 +195,25 @@ impl Device {
         true
     }
 }
+/// A search is an explicit, time-limited action. Existing controllers stay
+/// connected when it ends. Delayed discovery callbacks cannot restart it.
+#[derive(Default)]
+struct Search(Option<Instant>);
+
+impl Search {
+    fn start(&mut self, now: Instant) {
+        self.0 = Some(now + std::time::Duration::from_secs(60));
+    }
+    fn active(&self, now: Instant) -> bool {
+        self.0.is_some_and(|end| now < end)
+    }
+    fn stop(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub(super) struct Wireless {
+    search: Search,
     manager: Retained<CBCentralManager>,
     delegate: Retained<Delegate>,
     devices: BTreeMap<usize, Device>,
@@ -214,11 +232,26 @@ impl Wireless {
             )
         };
         Self {
+            search: Search::default(),
             manager,
             delegate,
             devices: BTreeMap::new(),
             next: 1 << 63,
             state: CBManagerState::Unknown,
+        }
+    }
+    pub(super) fn start_search(&mut self) {
+        self.search.start(Instant::now());
+    }
+    pub(super) fn searching(&self) -> bool {
+        self.search.active(Instant::now())
+    }
+    pub(super) fn stop_search(&mut self) {
+        self.search.stop();
+        unsafe {
+            if self.manager.isScanning() {
+                self.manager.stopScan();
+            }
         }
     }
     pub(super) fn status(&self) -> String {
@@ -230,8 +263,16 @@ impl Wireless {
             CBManagerState::Unsupported => {
                 "This Mac cannot connect to Switch 2 controllers over Bluetooth.".into()
             }
-            CBManagerState::PoweredOn if self.devices.values().any(|d| !d.received) => {
+            CBManagerState::PoweredOn
+                if self.devices.values().any(|d| !d.received && !d.closing) =>
+            {
                 "Connecting to a Switch 2 controller…".into()
+            }
+            CBManagerState::PoweredOn
+                if self.devices.values().any(|d| d.received && !d.closing) =>
+            {
+                "Switch 2 connected. Hold L and R on two unjoined Joy-Con 2 to use them together."
+                    .into()
             }
             CBManagerState::PoweredOn => {
                 "Hold the small sync button until the controller lights move.".into()
@@ -297,8 +338,9 @@ impl Wireless {
         if self.state != CBManagerState::PoweredOn {
             return;
         }
-        let scan =
-            self.devices.len() < 16 && !self.devices.values().any(|d| !d.received && !d.closing);
+        let scan = self.searching()
+            && self.devices.len() < 16
+            && !self.devices.values().any(|d| !d.received && !d.closing);
         unsafe {
             if scan && !self.manager.isScanning() {
                 self.manager
@@ -323,7 +365,8 @@ impl Wireless {
                     }
                 }
                 Event::Found(p, kind) => {
-                    if self.state != CBManagerState::PoweredOn
+                    if !self.searching()
+                        || self.state != CBManagerState::PoweredOn
                         || self.devices.len() >= 16
                         || self
                             .devices
@@ -448,5 +491,25 @@ impl Drop for Wireless {
                 self.manager.cancelPeripheralConnection(&d.native);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Search;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn switch_two_search_is_opt_in_and_can_be_restarted() {
+        let t = Instant::now();
+        let mut scan = Search::default();
+        assert!(!scan.active(t));
+        scan.start(t);
+        assert!(scan.active(t + Duration::from_secs(59)));
+        assert!(!scan.active(t + Duration::from_secs(60)));
+        scan.start(t + Duration::from_secs(61));
+        assert!(scan.active(t + Duration::from_secs(62)));
+        scan.stop();
+        assert!(!scan.active(t + Duration::from_secs(62)));
     }
 }

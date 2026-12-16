@@ -1,7 +1,7 @@
 //! Keep the macOS event loop responsive while a worker validates files.
 //! Only the main thread touches AppKit, the controller adapter or the lobby.
 use crate::view;
-use couch_input::{Action, Lobby, LobbyTone, SLOT_COUNT, Scene};
+use couch_input::{Action, ButtonCheck, Controller, Lobby, LobbyTone, SLOT_COUNT, Scene};
 use couch_mac::{Controllers, Sounds};
 use couch_session::{LaunchOptions, Session, SessionStatus, capture_ticks};
 use couch_setup::{Preferences, Profile, SEED_SHA256, Selections, SetupStatus};
@@ -36,7 +36,11 @@ pub const KEYS: isize = 12;
 pub const FIRMWARE: isize = 13;
 pub const EDIT: isize = 20;
 pub const REMOVE: isize = 30;
-pub const FIND: isize = 40;
+pub const CHECK: isize = 50;
+pub const CHECK_WAITING: isize = CHECK + 8;
+pub const FINISH_CHECK: isize = 59;
+pub const RESET_CHECK: isize = 60;
+pub const IDENTIFY: isize = 61;
 
 type Work = Result<Completed, String>;
 enum Completed {
@@ -60,6 +64,8 @@ pub struct App {
     pub can_save: bool,
     pub scan: Option<String>,
     pub scene: Scene,
+    pub test: Option<ButtonCheck>,
+    new_press: bool,
     pub working: Option<&'static str>,
     profile: Option<Arc<Profile>>,
     work: Option<JoinHandle<Work>>,
@@ -139,6 +145,8 @@ impl App {
             can_save,
             scan: None,
             scene: lobby.scene(Duration::ZERO),
+            test: None,
+            new_press: false,
             profile_error: if profile.is_none() {
                 Some(note.clone())
             } else {
@@ -176,7 +184,24 @@ impl App {
         self.notice_until = self.now.elapsed() + Duration::from_secs(9);
         self.redraw = true;
     }
+    pub fn checking(&self) -> Option<(&ButtonCheck, &Controller)> {
+        let test = self.test.as_ref()?;
+        let pad = self
+            .scene
+            .slots
+            .iter()
+            .filter_map(|s| s.controller.as_ref())
+            .chain(&self.scene.waiting)
+            .find(|p| p.id == test.id())?;
+        Some((test, pad))
+    }
     fn goto(&mut self, page: Page) {
+        self.test = None;
+        self.new_press = false;
+        if page != Page::Lobby {
+            self.hardware.stop_search();
+            self.scan = None;
+        }
         self.page = page;
         self.tell("");
         self.next_draw = Duration::ZERO;
@@ -401,6 +426,19 @@ impl App {
             }
             return;
         }
+        if let Some(test) = &self.test {
+            match tag {
+                FINISH_CHECK | ESCAPE | RETURN => self.goto(Page::Lobby),
+                RESET_CHECK => {
+                    self.test = Some(ButtonCheck::new(test.id()));
+                    self.redraw = true;
+                }
+                HELP => view::check_help(d),
+                IDENTIFY => self.hardware.identify(&self.lobby, test.id()),
+                _ => {}
+            }
+            return;
+        }
         match tag {
             HOME | ESCAPE => self.goto(Page::Home),
             RETURN => match self.page {
@@ -419,9 +457,27 @@ impl App {
                     self.tell("Open System Settings on your Mac, then choose Bluetooth.");
                 }
             }
-            SWITCH_TWO => {
-                self.hardware.connect_switch_2();
-                self.tell("Hold the small sync button until the lights move. Allow Bluetooth if your Mac asks.");
+            SWITCH_TWO if self.page == Page::Lobby => {
+                if self.hardware.bluetooth_status().is_some() {
+                    self.hardware.stop_search();
+                    self.tell("Search stopped. Connected controllers stay connected.");
+                } else {
+                    self.hardware.connect_switch_2();
+                    self.tell("Hold the small sync button until the lights move. Allow Bluetooth if your Mac asks.");
+                }
+                self.scan = self.hardware.bluetooth_status();
+            }
+            CHECK..=CHECK_WAITING if self.page == Page::Lobby => {
+                let pad = if tag == CHECK_WAITING {
+                    self.scene.waiting.first()
+                } else {
+                    self.scene.slots[(tag - CHECK) as usize].controller.as_ref()
+                };
+                if let Some(id) = pad.map(|p| p.id) {
+                    self.test = Some(ButtonCheck::new(id));
+                    self.lobby.tick(self.now.elapsed(), false, false);
+                    self.tell("");
+                }
             }
             SOUND => {
                 self.prefs.sound = !self.prefs.sound;
@@ -450,11 +506,6 @@ impl App {
                     self.play(LobbyTone::Leave);
                 }
                 self.next_draw = Duration::ZERO;
-            }
-            _ if (FIND..FIND + 8).contains(&tag) => {
-                if let Some(pad) = &self.scene.slots[(tag - FIND) as usize].controller {
-                    self.hardware.identify(&self.lobby, pad.id);
-                }
             }
             _ => {}
         }
@@ -563,7 +614,17 @@ impl App {
                 .session
                 .as_ref()
                 .is_some_and(|s| d.front_pid() == Some(s.pid()));
-            let active = self.page == Page::Lobby && d.is_front() && self.working.is_none();
+            let lobby_front = self.page == Page::Lobby && d.is_front() && self.working.is_none();
+            let active = lobby_front && self.test.is_none();
+            if let Some(test) = &mut self.test {
+                match test.observe(&self.lobby, lobby_front) {
+                    Some(changed) => self.new_press |= changed,
+                    None => {
+                        self.goto(Page::Lobby);
+                        self.tell("Your controller disconnected. Turn it back on and press a front button to rejoin.");
+                    }
+                }
+            }
             for event in self.lobby.tick(now, active, front) {
                 match event {
                     Action::Joined { .. } | Action::Paired { .. } => self.play(LobbyTone::Join),
@@ -580,6 +641,10 @@ impl App {
                     _ => {}
                 }
             }
+        } else if !self.closing {
+            // Drain existing Bluetooth callbacks when the file chooser or
+            // welcome page is active. No search or lobby actions on these pages.
+            self.hardware.keep_connections(&mut self.lobby);
         }
         if self
             .session
@@ -596,7 +661,15 @@ impl App {
             self.next_draw = now + Duration::from_millis(33);
             let scene = self.lobby.scene(now);
             let scan = self.hardware.bluetooth_status();
-            if scene != self.scene || scan != self.scan {
+            if scene != self.scene || scan != self.scan || self.new_press {
+                self.new_press = false;
+                if self.scan.is_some()
+                    && scan.is_none()
+                    && self.page == Page::Lobby
+                    && self.test.is_none()
+                {
+                    self.tell("The Switch 2 search finished. To look again, choose Find Switch 2.");
+                }
                 self.scene = scene;
                 self.scan = scan;
                 self.redraw = true;

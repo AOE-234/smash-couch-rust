@@ -1,28 +1,10 @@
 use crate::app::*;
-use couch_input::{Controller, SlotPhase};
+use couch_input::{Controller, Response, SlotPhase};
 use couch_window::{ACCENT, Desktop, INK, MUTED, NSView, PANEL};
 use std::path::Path;
 
 const READY: u32 = 0x193a3b;
 const HINT: u32 = 0xf9d895;
-
-fn device_label(p: &Controller) -> &'static str {
-    let name = p.name.to_ascii_lowercase();
-    for (needle, label) in [
-        ("joy-con 2", "Joy-Con 2"),
-        ("joy-con", "Joy-Con"),
-        ("dualsense", "DualSense"),
-        ("dualshock", "DualShock"),
-        ("gamecube", "GameCube"),
-        ("pro controller", "Switch Pro"),
-        ("xbox", "Xbox"),
-    ] {
-        if name.contains(needle) {
-            return label;
-        }
-    }
-    p.family.display_name()
-}
 
 fn clipped(s: &str, n: usize) -> String {
     let mut clean = s.chars().filter(|c| !c.is_control());
@@ -51,7 +33,7 @@ pub fn help(d: &Desktop, page: Page) {
         ),
         Page::Lobby | Page::Playing => (
             "How to connect a controller",
-            "1. Plug in the controller with a data cable, or open Bluetooth settings and put the controller in pairing mode.\n\n2. Select its name on your Mac and return to this window.\n\n3. Press A or any of the four front buttons. On PlayStation, try the cross button. Each person gets a card here.\n\nWith a single Joy-Con, hold it sideways. For Joy-Con 2, choose Find Joy-Con 2 and allow Bluetooth when asked.\n\nA controller appearing here does not guarantee it will work in a game.",
+            "1. Plug in the controller with a data cable, or open Bluetooth settings and put the controller in pairing mode.\n\n2. Select its name on your Mac and return to this window.\n\n3. Press A or any of the four front buttons. On PlayStation, try the cross button. Each person gets a card here.\n\nFor an original left Joy-Con, connect the right half too. For a Switch 2 controller, choose Find Switch 2 and allow Bluetooth. Hold L and R before joining to use two Joy-Con 2 together.\n\nChoose Test to try buttons, sticks and triggers.\n\nA controller appearing here does not guarantee it will work in a game.",
         ),
         Page::Home => (
             "About this preview",
@@ -67,7 +49,7 @@ pub fn draw(d: &Desktop, m: &App) {
     d.label(v, [34., 21., 154., 23.], "SMASH  COUCH", 15., 0.48, ACCENT);
     d.label(v, [187., 23., 175., 22.], "RUST PREVIEW", 12., 0.27, MUTED);
     if m.working.is_none() && m.page != Page::Playing {
-        if m.page == Page::Lobby {
+        if m.page == Page::Lobby && m.test.is_none() {
             d.button(
                 v,
                 [558., 13., 123., 35.],
@@ -289,6 +271,10 @@ fn battery(p: &Controller) -> String {
         .unwrap_or_default()
 }
 fn lobby(d: &Desktop, v: &NSView, m: &App) {
+    if let Some((test, controller)) = m.checking() {
+        show_test(d, v, test, controller);
+        return;
+    }
     let s = &m.scene;
     let headline = if s.joined_count == 0 {
         "Press a front button to join".to_owned()
@@ -306,29 +292,38 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
         0.22,
         ACCENT,
     );
+    let waiting = s.waiting.first();
     let hint = if !m.note.is_empty() {
         m.note.clone()
+    } else if let Some(p) = waiting {
+        format!("{} connected. {}", p.model(), p.join_hint())
     } else if let Some(desc) = m.scan.as_ref() {
         desc.clone()
-    } else if let Some(waiting) = s.waiting.first() {
-        format!(
-            "{} is connected. Press {} or another front button to join.",
-            device_label(waiting),
-            waiting.family.join_label()
-        )
     } else if s.joined_count == 0 {
-        "Plug one in or open Bluetooth settings below. Try A on Xbox or Switch, or ✕ on PlayStation.".into()
+        "Plug one in or choose Bluetooth settings. Try A on Xbox or Switch, or ✕ on PlayStation."
+            .into()
     } else {
-        "Press the buttons and watch your card. Each new player gets a place of their own.".into()
+        "Choose Test on your card to try every button. Choose Edit to change your name.".into()
     };
+    let width = if waiting.is_some() { 642. } else { 790. };
     d.label(
         v,
-        [35., 103., 790., 46.],
-        &clipped(&hint, 161),
+        [35., 103., width, 46.],
+        &clipped(&hint, 155),
         15.,
         0.,
         MUTED,
     );
+    if waiting.is_some() {
+        d.button(
+            v,
+            [682., 103., 146., 38.],
+            "Test buttons",
+            CHECK_WAITING,
+            false,
+            true,
+        );
+    }
     for slot in s.slots.iter().take(s.visible_slots.min(8)) {
         let i = slot.index;
         let x = 34. + (i % 4) as f64 * 200.;
@@ -344,7 +339,7 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
             if ready { INK } else { MUTED },
         );
         if let Some(p) = &slot.controller {
-            let desc = format!("{}{}", device_label(p), battery(p));
+            let desc = format!("{}{}", p.model(), battery(p));
             d.label(v, [x + 13., y + 38., 170., 21.], &desc, 12., 0., MUTED);
             let labels = p.face_labels();
             let key: Vec<_> = labels
@@ -352,14 +347,14 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
                 .zip(p.pressed_faces)
                 .filter_map(|(label, down)| down.then_some(*label))
                 .collect();
-            let feedback = if !key.is_empty() {
+            let feedback = if slot.phase == SlotPhase::Releasing {
+                "Let go to join".into()
+            } else if !key.is_empty() {
                 key.join("  +  ")
             } else if p.active {
                 "Button pressed".into()
-            } else if slot.phase == SlotPhase::Releasing {
-                "Let go to join".into()
-            } else if let Some(key) = p.start {
-                format!("Ready   ·   Start = {key}")
+            } else if let Some(key) = p.leave {
+                format!("Ready   ·   Leave = {key}")
             } else {
                 "Ready".into()
             };
@@ -371,42 +366,20 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
                 0.27,
                 ACCENT,
             );
-            let joy = p.name.to_lowercase().contains("joy-con 2");
-            if joy {
+            for (offset, width, text, action) in [
+                (4., 56., "Test", CHECK),
+                (61., 53., "Edit", EDIT),
+                (115., 72., "Leave", REMOVE),
+            ] {
                 d.button(
                     v,
-                    [x + 5., y + 93., 57., 32.],
-                    "Edit",
-                    EDIT + i as isize,
-                    false,
-                    true,
-                );
-                d.button(
-                    v,
-                    [x + 51., y + 93., 61., 32.],
-                    "Find",
-                    FIND + i as isize,
-                    false,
-                    true,
-                );
-            } else {
-                d.button(
-                    v,
-                    [x + 6., y + 93., 97., 32.],
-                    "Rename",
-                    EDIT + i as isize,
+                    [x + offset, y + 93., width, 32.],
+                    text,
+                    action + i as isize,
                     false,
                     true,
                 );
             }
-            d.button(
-                v,
-                [x + 111., y + 93., 74., 32.],
-                "Leave",
-                REMOVE + i as isize,
-                false,
-                true,
-            );
         } else {
             d.label(
                 v,
@@ -442,7 +415,7 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
             0.36,
             INK,
         );
-        d.label(v,[52.,353.,748.,50.],"More places appear as you connect more controllers. Hold a single Joy-Con sideways. For a new Joy-Con 2, choose Find Joy-Con 2 below.",15.,0.,MUTED);
+        d.label(v,[52.,353.,748.,50.],"For Switch 2, choose Find Switch 2. To use both Joy-Con 2 as one controller, hold L on the left half and R on the right half before joining.",15.,0.,MUTED);
     }
     d.label(v,[35.,445.,781.,46.],if m.saved.ready(){"Your files are saved. You can check what the new player can read. Games aren’t playable yet."}else{"No files needed here. Use the original Mac preview when you want to play."},14.,0.,HINT);
     d.button(v, [26., 504., 94., 40.], "Home", HOME, false, true);
@@ -457,7 +430,11 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
     d.button(
         v,
         [301., 504., 170., 40.],
-        "Find Joy-Con 2",
+        if m.scan.is_some() {
+            "Stop search"
+        } else {
+            "Find Switch 2"
+        },
         SWITCH_TWO,
         false,
         true,
@@ -489,6 +466,89 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
             m.can_setup(),
         );
     }
+}
+
+pub fn check_help(d: &Desktop) {
+    d.message(
+        "Try your controller",
+        "Press a button or move a stick. A dot means the button is down now. A check mark stays after you let go.\n\nSome controllers have fewer buttons. Nothing has to be checked off before you can go back. Generic controllers may use different names.\n\nThe Start and Leave buttons are safe to try here. Choose Done to return to your player card.",
+    );
+}
+
+fn show_test(d: &Desktop, v: &NSView, test: &couch_input::ButtonCheck, p: &Controller) {
+    let title = format!("Try your {}", p.model());
+    d.label(v, [34., 57., 790., 45.], &title, 29., 0.43, INK);
+    let message = if !test.ready() {
+        "Let go of the buttons and sticks to begin."
+    } else if p.start.is_none() {
+        "Connect both halves to use a pair. This preview can’t name every button on the left half alone."
+    } else {
+        "Press a button or move a stick.   ●  Held now     ✓  Already tried"
+    };
+    d.label(
+        v,
+        [35., 104., 792., 43.],
+        message,
+        16.,
+        0.04,
+        if test.ready() { MUTED } else { HINT },
+    );
+    let names = p.check_labels();
+    let mut row = 0;
+    for (i, group) in names.as_chunks::<4>().0.iter().enumerate() {
+        if group.iter().all(|s| s.is_empty()) {
+            continue;
+        }
+        for (col, text) in group.iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            let (prefix, background, color) = match test.response(i * 4 + col) {
+                Response::Pressed => ("●  ", ACCENT, 0x102824),
+                Response::Seen => ("✓  ", READY, ACCENT),
+                Response::Waiting => ("", PANEL, INK),
+            };
+            let x = 34. + col as f64 * 200.;
+            let y = 153. + row as f64 * 48.;
+            d.panel(v, [x, y, 191., 42.], background);
+            d.label(
+                v,
+                [x + 12., y + 10., 173., 25.],
+                &format!("{prefix}{text}"),
+                15.,
+                0.30,
+                color,
+            );
+        }
+        row += 1;
+    }
+    d.label(
+        v,
+        [36., 448., 786., 43.],
+        "You can try Start and Leave safely here. It’s fine if your controller has fewer buttons.",
+        15.,
+        0.,
+        MUTED,
+    );
+    d.button(
+        v,
+        [28., 504., 145., 40.],
+        "Clear marks",
+        RESET_CHECK,
+        false,
+        true,
+    );
+    if p.name.to_ascii_lowercase().contains("joy-con 2") {
+        d.button(
+            v,
+            [180., 504., 179., 40.],
+            "Find by vibration",
+            IDENTIFY,
+            false,
+            true,
+        );
+    }
+    d.button(v, [650., 504., 181., 40.], "Done", FINISH_CHECK, true, true);
 }
 
 fn playing(d: &Desktop, v: &NSView, m: &App) {

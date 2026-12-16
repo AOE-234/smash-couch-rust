@@ -186,12 +186,25 @@ impl Controllers {
     }
     /// Only ask for Bluetooth access when a player requests Switch 2 support.
     pub fn connect_switch_2(&mut self) {
-        if self.wireless.is_none() {
-            self.wireless = Some(Wireless::start(self.main))
+        self.wireless
+            .get_or_insert_with(|| Wireless::start(self.main))
+            .start_search();
+    }
+    pub fn stop_search(&mut self) {
+        if let Some(w) = &mut self.wireless {
+            w.stop_search()
         }
     }
     pub fn bluetooth_status(&self) -> Option<String> {
-        self.wireless.as_ref().map(Wireless::status)
+        self.wireless
+            .as_ref()
+            .filter(|w| w.searching())
+            .map(Wireless::status)
+    }
+    pub fn keep_connections(&mut self, lobby: &mut Lobby) {
+        if let Some(w) = self.wireless.as_mut() {
+            w.poll(lobby)
+        }
     }
     pub fn poll(&mut self, lobby: &mut Lobby) {
         let now = Instant::now();

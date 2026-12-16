@@ -248,3 +248,65 @@ fn gamecube_uses_home_for_view_while_pro_ignores_it() {
         assert_eq!(lobby.slots()[0].sample.buttons, MENU | expected);
     }
 }
+
+#[test]
+fn practice_has_device_specific_hints_and_cannot_merge_two_halves() {
+    let mut lobby = Lobby::default();
+    for (index, kind) in [Kind::Left, Kind::Right, Kind::GameCube, Kind::Pro]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(lobby.switch2_report(index as u64 + 1, kind, &report(0)));
+    }
+    let scene = lobby.scene(Duration::ZERO);
+    let left = &scene.waiting[0];
+    let right = &scene.waiting[1];
+    let cube = &scene.waiting[2];
+    assert!(left.join_hint().contains("arrow"));
+    assert_eq!(
+        &left.check_labels()[..8],
+        &["←", "↓", "↑", "→", "SL", "SR", "L", "ZL"]
+    );
+    assert_eq!(
+        &right.check_labels()[..8],
+        &["A", "X", "B", "Y", "SL", "SR", "R", "ZR"]
+    );
+    assert_eq!(cube.check_labels()[1], "A");
+    assert_eq!(&cube.check_labels()[14..16], &["Home", "Start"]);
+    assert_eq!(scene.waiting[3].model(), "Switch 2 Pro");
+    let mut test = couch_input::ButtonCheck::new(1);
+    test.observe(&lobby, true);
+    lobby.switch2_report(1, Kind::Left, &report(LEFT | 1 << 19));
+    lobby.switch2_report(2, Kind::Right, &report(RIGHT));
+    assert!(lobby.tick(Duration::ZERO, false, false).is_empty());
+    assert_eq!(lobby.connected_count(), 4);
+    test.observe(&lobby, true);
+    assert_eq!(test.response(0), couch_input::Response::Pressed);
+    assert_eq!(test.response(6), couch_input::Response::Pressed);
+    lobby.switch2_report(3, Kind::GameCube, &report(A));
+    let updated = lobby.scene(Duration::ZERO);
+    assert_eq!(
+        updated.waiting[2].pressed_faces,
+        [false, true, false, false]
+    );
+}
+
+#[test]
+fn leaving_a_check_with_shoulders_held_does_not_pair_the_players() {
+    let mut lobby = Lobby::default();
+    lobby.switch2_report(2, Kind::Left, &report(LEFT));
+    lobby.switch2_report(3, Kind::Right, &report(RIGHT));
+    assert!(lobby.tick(Duration::ZERO, false, false).is_empty());
+    assert!(tick(&mut lobby, 4).is_empty());
+    assert!(tick(&mut lobby, 500).is_empty());
+    assert_eq!(lobby.connected_count(), 2);
+    lobby.switch2_report(2, Kind::Left, &report(0));
+    lobby.switch2_report(3, Kind::Right, &report(0));
+    tick(&mut lobby, 504);
+    lobby.switch2_report(2, Kind::Left, &report(LEFT));
+    lobby.switch2_report(3, Kind::Right, &report(RIGHT));
+    assert_eq!(
+        tick(&mut lobby, 508),
+        [Action::Paired { left: 2, right: 3 }]
+    );
+}

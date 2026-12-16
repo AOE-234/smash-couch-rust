@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod check;
 mod feedback;
 pub mod joycon;
 mod pad;
@@ -13,6 +14,7 @@ pub mod sampling;
 mod scene;
 mod slot;
 
+pub use check::{ButtonCheck, Response};
 pub use feedback::{LobbyTone, player_color, player_index, player_light, switch2_lights};
 pub use joycon::{JoyCon2Kind, JoyCon2Report, JoyCon2Stick};
 pub use pad::{
@@ -74,6 +76,7 @@ struct Pad {
     charging: bool,
     last_activity: Option<Duration>,
     hold_since: Option<Duration>,
+    release_before_pair: bool,
 }
 
 impl Pad {
@@ -98,6 +101,7 @@ impl Pad {
             charging: false,
             last_activity: None,
             hold_since: None,
+            release_before_pair: false,
         }
     }
 
@@ -237,6 +241,14 @@ impl Lobby {
             return false;
         }
         let layout = PadLayout::for_controller(category, name, a_symbol);
+        // The product category distinguishes a pair from a single left half
+        // even if macOS gives them the same friendly vendor name.
+        let name = match category {
+            "Nintendo Switch Joy-Con (L)" => "Joy-Con (L)",
+            "Nintendo Switch Joy-Con (L/R)" => "Joy-Con (L/R)",
+            "Nintendo Switch Joy-Con (R)" if layout == PadLayout::SidewaysRight => "Joy-Con (R)",
+            _ => name,
+        };
         self.pads.push(Pad::new(
             id,
             name,
@@ -448,7 +460,8 @@ impl Lobby {
                 let (part, None) = pad.parts? else {
                     return None;
                 };
-                (part.wants_pair(kind) && self.slot(pad.id()).is_none()).then_some((pad.id(), part))
+                (!pad.release_before_pair && part.wants_pair(kind) && self.slot(pad.id()).is_none())
+                    .then_some((pad.id(), part))
             })
         };
         let (left, first) = holding(JoyCon2Kind::Left)?;
@@ -485,7 +498,21 @@ impl Lobby {
         let allows_actions = lobby_front || (running && game_front);
         let edges = allows_actions && self.actions_were_allowed && !self.stopping;
         self.actions_were_allowed = allows_actions;
-        if let Some(event) = self.pair_waiting() {
+        // L and R form a pair by level, not by an edge. If either was
+        // held during practice, its owner must release it before pairing.
+        for pad in &mut self.pads {
+            if let Some((part, None)) = pad.parts {
+                if !part.wants_pair(part.kind) {
+                    pad.release_before_pair = false;
+                } else if !edges {
+                    pad.release_before_pair = true;
+                }
+            }
+        }
+        if allows_actions
+            && !self.stopping
+            && let Some(event) = self.pair_waiting()
+        {
             actions.push(event);
         }
 
