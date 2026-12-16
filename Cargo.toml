@@ -10,3 +10,6 @@ publish = false
 
 [profile.dev]
 debug = 1
+
+[profile.release]
+overflow-checks = true

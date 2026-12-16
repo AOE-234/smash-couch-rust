@@ -1,0 +1,14 @@
+[package]
+name = "ryubing-cpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "MIT"
+description = "Portable checked AArch64 integer interpreter derived from ARMeilleure"
+
+[lib]
+name = "ryubing_cpu"
+path = "src/lib.rs"
+
+[dependencies]

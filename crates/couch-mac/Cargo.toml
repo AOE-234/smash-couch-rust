@@ -1,0 +1,15 @@
+[package]
+name = "couch-mac"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Apple Game Controller, Bluetooth and player feedback for Smash Couch"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+couch-input = { path = "../couch-input" }
+objc2 = "0.6.5"
+objc2-game-controller = "0.3.2"
+objc2-core-bluetooth = "0.3.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std","NSObject","NSArray","NSDictionary","NSString","NSUUID","NSError","NSData","NSValue","NSEnumerator"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSSound", "NSWorkspace","NSRunningApplication"] }

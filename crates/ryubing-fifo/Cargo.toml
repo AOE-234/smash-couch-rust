@@ -1,0 +1,15 @@
+[package]
+name = "ryubing-fifo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Standalone Maxwell GPFIFO and MME interpreter"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
