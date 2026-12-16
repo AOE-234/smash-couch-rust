@@ -559,8 +559,13 @@ name = "ryubing-horizon"
 version = "0.1.0"
 dependencies = [
  "ryubing-cpu",
+ "ryubing-dma",
+ "ryubing-fifo",
  "ryubing-ipc",
  "ryubing-loader",
+ "ryubing-nvmap",
+ "ryubing-surface",
+ "ryubing-texture",
  "thiserror",
 ]
 

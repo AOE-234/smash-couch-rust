@@ -2,6 +2,7 @@
 //! thread schedules guest threads cooperatively. Unimplemented operations
 //! stop with an explicit reason instead of returning fabricated game state.
 #![forbid(unsafe_code)]
+pub mod gpu;
 pub mod handles;
 pub mod memory;
 mod service;

@@ -5,7 +5,7 @@
 //! addresses. The caller supplies translation, access validation, coherency,
 //! timestamps and any resource tracking required by its memory implementation.
 //!
-//! DMA uses fixed-size scratch space. InlineToMemory borrows staging storage
+//! DMA uses fixed-size scratch space. InlineToMemory gets staging storage
 //! from its caller and never allocates storage based on guest registers.
 //!
 //! Ported from the Ryujinx MIT reference source.
@@ -929,14 +929,14 @@ enum UploadState {
 /// upload. A failed launch or failed final write leaves the engine idle,
 /// requiring a fresh launch. Successful completion ignores further data
 /// until the next launch, as in the extracted implementation.
-pub struct InlineToMemory<'a> {
+pub struct InlineToMemory<S> {
     regs: Registers,
-    staging: &'a mut [u8],
+    staging: S,
     state: UploadState,
 }
 
-impl<'a> InlineToMemory<'a> {
-    pub fn new(staging: &'a mut [u8]) -> Self {
+impl<S: AsRef<[u8]> + AsMut<[u8]>> InlineToMemory<S> {
+    pub fn new(staging: S) -> Self {
         Self {
             regs: Registers::new(),
             staging,
@@ -953,7 +953,7 @@ impl<'a> InlineToMemory<'a> {
         match offset {
             inline::LAUNCH => {
                 self.state = UploadState::Idle;
-                let upload = Upload::decode(&self.regs, value, self.staging.len())?;
+                let upload = Upload::decode(&self.regs, value, self.staging.as_ref().len())?;
                 self.state = UploadState::Receiving(upload, 0);
                 Ok(())
             }
@@ -984,12 +984,12 @@ impl<'a> InlineToMemory<'a> {
         };
         let count = words.len().min((upload.size - used) / 4);
         for &word in &words[..count] {
-            self.staging[used..used + 4].copy_from_slice(&word.to_le_bytes());
+            self.staging.as_mut()[used..used + 4].copy_from_slice(&word.to_le_bytes());
             used += 4;
         }
         if used == upload.size {
             self.state = UploadState::Idle;
-            upload.finish(&self.staging[..used], mem)?;
+            upload.finish(&self.staging.as_ref()[..used], mem)?;
             self.state = UploadState::Finished;
         } else {
             self.state = UploadState::Receiving(upload, used);
@@ -1082,7 +1082,11 @@ mod tests {
         }
     }
 
-    fn inline_setup(d: &mut InlineToMemory<'_>, m: &mut Ram, pairs: &[(u32, u32)]) {
+    fn inline_setup<S: AsRef<[u8]> + AsMut<[u8]>>(
+        d: &mut InlineToMemory<S>,
+        m: &mut Ram,
+        pairs: &[(u32, u32)],
+    ) {
         for &(o, v) in pairs {
             d.write(o, v, m).unwrap();
         }

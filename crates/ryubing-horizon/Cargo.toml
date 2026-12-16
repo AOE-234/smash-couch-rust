@@ -11,3 +11,8 @@ ryubing-cpu = { path = "../ryubing-cpu" }
 ryubing-ipc = { path = "../ryubing-ipc" }
 ryubing-loader = { path = "../ryubing-loader" }
 thiserror = "2"
+ryubing-nvmap = { path = "../ryubing-nvmap" }
+ryubing-surface = { path = "../ryubing-surface" }
+ryubing-fifo = { path = "../ryubing-fifo" }
+ryubing-texture = { path = "../ryubing-texture" }
+ryubing-dma = { path = "../ryubing-dma" }
