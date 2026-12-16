@@ -9,6 +9,7 @@ const LAYER: u64 = 1;
 pub(crate) struct Host {
     pub display: vi::State,
     pub active: bool,
+    pub exit: bool,
     pub vsync: bool,
     pub buffer_free: bool,
 }
@@ -58,6 +59,7 @@ pub(super) fn new() -> am::Applet<Host> {
     let host = Host {
         display: vi::State::new(),
         active: false,
+        exit: false,
         vsync: false,
         buffer_free: false,
     };
@@ -73,6 +75,24 @@ pub(super) fn new() -> am::Applet<Host> {
     a
 }
 impl Services {
+    /// The point-in-time notification belongs to the returned readable
+    /// event. A duplicated handle or active waiter can outlive its creator.
+    fn applet_signal(&mut self, event: am::Event) -> Signal {
+        if !matches!(event, am::Event::Local(..)) {
+            return Signal::Applet(event);
+        }
+        let latch = self
+            .copied_events
+            .get(&event)
+            .and_then(std::rc::Weak::upgrade)
+            .unwrap_or_else(|| Rc::new(Cell::new(false)));
+        if self.applet.signaled(event) {
+            self.applet.clear(event);
+            latch.set(true);
+        }
+        self.copied_events.insert(event, Rc::downgrade(&latch));
+        Signal::Local(latch)
+    }
     pub(super) fn application(&mut self, id: am::Service, call: &mut Call<'_>) -> Result<Answer> {
         let cmd = call.cmd;
         let n = self.applet.inline_size(id, cmd);
@@ -94,12 +114,11 @@ impl Services {
         } else {
             Input::None
         };
-        // Double-buffer layer creation would leave an orphaned first layer
-        // with our single-layer compositor. Reject before making any grants.
-        if cmd == 44 {
-            return Err(Error::Service("second display layer", cmd));
+        let exiting = cmd == 0 && self.applet.controller(id).is_some();
+        let result = self.applet.dispatch_guest(id, cmd, call.inline(n)?, how);
+        if exiting && result.code == 0 {
+            self.applet.host.exit = true;
         }
-        let result = self.applet.dispatch(id, cmd, call.inline(n)?, how);
         let mut answer = Answer {
             code: result.code,
             data: result.data,
@@ -107,7 +126,7 @@ impl Services {
         };
         match result.output {
             Some(Output::Child(c)) => answer.child = Some(Object::Channel(Service::Application(c))),
-            Some(Output::Readable(e)) => answer.child = Some(Object::Signal(Signal::Applet(e))),
+            Some(Output::Readable(e)) => answer.child = Some(Object::Signal(self.applet_signal(e))),
             Some(Output::Buffer(b)) => call.put(0, &b)?,
             None => {}
         }
@@ -161,13 +180,17 @@ impl Process {
         self.services
             .applet
             .notify(Notice::FocusChanged(focus))
-            .map_err(|_| Error::Resource)
+            .map_err(|_| Error::Resource)?;
+        self.poll_waits();
+        Ok(())
     }
     pub fn request_exit(&mut self) -> Result<()> {
         self.services
             .applet
             .notify(Notice::Exit)
-            .map_err(|_| Error::Resource)
+            .map_err(|_| Error::Resource)?;
+        self.poll_waits();
+        Ok(())
     }
     pub fn display_refresh(&mut self) {
         self.services.applet.host.vsync = true;
@@ -186,5 +209,36 @@ impl Process {
         }
         hid.update(pads).map_err(|_| Error::Ipc)?;
         self.set_input(hid.bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn child(reply: am::Reply) -> am::Service {
+        match reply.output {
+            Some(Output::Child(id)) => id,
+            _ => panic!("expected child"),
+        }
+    }
+    #[test]
+    fn copied_events_remain_readable_after_controller_close() {
+        let mut s = Services::new();
+        let proxy = child(
+            s.applet
+                .dispatch_guest(am::ROOT, 0, &[0; 8], Input::Open { pid: PID }),
+        );
+        let controller = child(s.applet.dispatch_guest(proxy, 1, &[], Input::None));
+        let result = s.applet.dispatch_guest(controller, 9, &[], Input::None);
+        let Some(Output::Readable(id)) = result.output else {
+            panic!("expected readable event")
+        };
+        let waiter = s.applet_signal(id);
+        let copy = s.applet_signal(id);
+        let table = Handles::new(8).unwrap();
+        s.dispose(&table, Service::Application(controller));
+        assert!(s.signaled(&waiter));
+        s.clear(&copy);
+        assert!(!s.signaled(&waiter));
     }
 }

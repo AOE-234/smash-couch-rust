@@ -34,6 +34,7 @@ pub(super) enum Service {
 pub(super) enum Signal {
     Audio(audio::BufferEvent),
     Applet(am::Event),
+    Local(Rc<Cell<bool>>),
     Display(vi::Event),
 }
 #[derive(Debug, Clone)]
@@ -82,6 +83,7 @@ pub(super) struct Services {
     pub ids: Vec<u32>,
     pub active: bool,
     pub applet: am::Applet<application::Host>,
+    copied_events: BTreeMap<am::Event, std::rc::Weak<Cell<bool>>>,
     pub sound: Option<audio::Manager>,
     pub video: video::Video,
 }
@@ -185,12 +187,14 @@ impl Services {
             ids: (0..8).collect(),
             active: false,
             applet: application::new(),
+            copied_events: BTreeMap::new(),
             sound: None,
             video: video::Video::default(),
         }
     }
     pub fn signaled(&self, signal: &Signal) -> bool {
         match signal {
+            Signal::Local(e) => e.get(),
             Signal::Audio(e) => e.is_signaled(),
             Signal::Applet(e) => self.applet.signaled(*e),
             Signal::Display(e) => self.applet.host.signaled(*e),
@@ -198,6 +202,7 @@ impl Services {
     }
     pub fn clear(&mut self, signal: &Signal) {
         match signal {
+            Signal::Local(e) => e.set(false),
             Signal::Audio(e) => {
                 e.clear();
             }
@@ -218,6 +223,9 @@ impl Services {
         match service {
             Service::Application(s) if s != am::ROOT => {
                 self.applet.close(s);
+                self.copied_events.retain(|e, weak| {
+                    !matches!(e,am::Event::Local(owner,_) if *owner==s) && weak.strong_count() != 0
+                });
             }
             Service::Audio(id) => {
                 if let Some(a) = &mut self.sound {

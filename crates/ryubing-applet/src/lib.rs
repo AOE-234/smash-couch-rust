@@ -197,7 +197,7 @@ pub enum Focus {
     Out = 2,
 }
 
-/// Each post enqueues exactly one message. The host chooses order and timing.
+/// State changes normally enqueue one message. Focus has only a latest state.
 #[derive(Clone, Copy, Debug)]
 pub enum Notice {
     Foreground,
@@ -309,8 +309,15 @@ impl<H: Host> Applet<H> {
         }
     }
 
-    /// A full queue leaves both state and event unchanged.
+    /// Multiple focus changes before a read need only one pending notification.
     pub fn notify(&mut self, notice: Notice) -> AmResult<()> {
+        if let Notice::FocusChanged(focus) = notice
+            && self.messages.contains(&15)
+        {
+            self.focus = focus;
+            self.signals.insert(Event::Messages);
+            return Ok(());
+        }
         if self.messages.len() >= MAX_MESSAGES {
             return Err(MEMORY_ALLOCATION_FAILED);
         }
@@ -447,6 +454,25 @@ impl<H: Host> Applet<H> {
         }
     }
 
+    /// Do not advertise source stubs as working services to a live guest.
+    /// The reference dispatcher below also preserves the source responses
+    /// for comparison when the backing services are implemented.
+    pub fn dispatch_guest(&mut self, id: Service, cmd: u32, d: &[u8], input: Input<'_>) -> Reply {
+        let unavailable = match self.objects.get(&id) {
+            Some(Object::Common(_)) => matches!(cmd, 10 | 13),
+            Some(Object::Functions(_)) => matches!(cmd, 25 | 26 | 28 | 66 | 67),
+            Some(Object::Audio) => matches!(cmd, 0 | 3 | 4),
+            Some(Object::Controller(..)) => matches!(cmd, 1 | 2 | 44),
+            _ => false,
+        };
+        if unavailable {
+            return Reply {
+                code: NOT_IMPLEMENTED,
+                ..Default::default()
+            };
+        }
+        self.dispatch(id, cmd, d, input)
+    }
     pub fn dispatch(&mut self, id: Service, cmd: u32, d: &[u8], input: Input<'_>) -> Reply {
         self.run(id, cmd, d, input).unwrap_or_else(|code| Reply {
             code,
@@ -882,6 +908,42 @@ mod tests {
         assert_eq!(get(&mut a, g, 9).data, [1]);
     }
 
+    #[test]
+    fn a_busy_guest_observes_the_latest_focus_and_can_still_receive_exit() {
+        let (mut a, s) = setup(0);
+        for i in 0..MAX_MESSAGES * 4 {
+            a.notify(Notice::FocusChanged(if i % 2 == 0 {
+                Focus::Out
+            } else {
+                Focus::In
+            }))
+            .unwrap();
+        }
+        a.notify(Notice::Exit).unwrap();
+        assert_eq!(get(&mut a, s, 9).data, [1]);
+        assert_eq!(get(&mut a, s, 1).data, 15u32.to_le_bytes());
+        assert_eq!(get(&mut a, s, 1).data, 4u32.to_le_bytes());
+        assert_eq!(get(&mut a, s, 1).code, NO_MESSAGES);
+        assert_eq!(
+            a.dispatch_guest(s, 10, &[], Input::None).code,
+            NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            a.dispatch_guest(s, 13, &[], Input::None).code,
+            NOT_IMPLEMENTED
+        );
+        let (mut a, f) = setup(20);
+        assert_eq!(
+            a.dispatch_guest(f, 25, &[0; 40], Input::None).code,
+            NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            a.dispatch_guest(f, 67, &1u32.to_le_bytes(), Input::None)
+                .code,
+            NOT_IMPLEMENTED
+        );
+        assert_eq!(a.dispatch_guest(f, 65, &[], Input::None).data, [0]);
+    }
     #[test]
     fn controller_order() {
         let (mut a, s) = setup(1);

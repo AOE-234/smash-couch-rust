@@ -156,6 +156,7 @@ impl Process {
             self.counter,
         )?;
         self.memory.write(addr, &reply)?;
+        self.exited |= self.services.applet.host.exit;
         Ok(0)
     }
     fn overlaps_transfer(&self, start: u64, size: u64) -> bool {
