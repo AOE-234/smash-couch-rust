@@ -76,10 +76,7 @@ impl Player {
                 [PlayerInput::default(); 8]
             };
             let pads = values.map(controls::pad);
-            self.hid
-                .update(&pads)
-                .map_err(|_| "The controller data was incomplete.")?;
-            self.process.set_input(self.hid.bytes())?;
+            self.process.update_controllers(&mut self.hid, &pads)?;
             self.next_input = now + POLL;
         }
         if now >= self.due {

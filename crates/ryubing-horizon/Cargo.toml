@@ -16,3 +16,8 @@ ryubing-surface = { path = "../ryubing-surface" }
 ryubing-fifo = { path = "../ryubing-fifo" }
 ryubing-texture = { path = "../ryubing-texture" }
 ryubing-dma = { path = "../ryubing-dma" }
+ryubing-applet = { path = "../ryubing-applet" }
+ryubing-display = { path = "../ryubing-display" }
+ryubing-audio-out = { path = "../ryubing-audio-out" }
+ryubing-hid = { path = "../ryubing-hid" }
+ryubing-audio = {path="../ryubing-audio"}

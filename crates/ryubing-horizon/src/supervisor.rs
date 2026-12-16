@@ -8,7 +8,6 @@ use crate::{
     service::Service,
 };
 use ryubing_cpu::Memory;
-use ryubing_ipc::Request;
 use std::{cell::Cell, rc::Rc};
 
 const fn kernel(description: u64) -> u64 {
@@ -22,6 +21,7 @@ const INVALID_MEMORY: u64 = kernel(106);
 const PERMISSION: u64 = kernel(108);
 const INVALID_HANDLE: u64 = kernel(114);
 const TIMEOUT: u64 = kernel(117);
+const CANCELLED: u64 = kernel(118);
 const INVALID_ENUM: u64 = kernel(120);
 const NOT_FOUND: u64 = kernel(121);
 const INVALID_STATE: u64 = kernel(125);
@@ -44,8 +44,91 @@ fn ready(thread: &Thread) -> bool {
 }
 
 impl Process {
+    fn signaled_index(&self, objects: &[Object]) -> Option<u64> {
+        objects
+            .iter()
+            .position(|object| match object {
+                Object::Event {
+                    flag,
+                    writable: false,
+                } => flag.get(),
+                Object::Signal(source) => self.services.signaled(source),
+                Object::Thread(thread) => ready(&self.threads[*thread]),
+                _ => false,
+            })
+            .map(|pos| pos as u64)
+    }
+
+    pub(super) fn poll_waits(&mut self) {
+        for id in 0..self.threads.len() {
+            let Life::Waiting(until) = self.threads[id].life else {
+                continue;
+            };
+            let fired = self.signaled_index(&self.threads[id].waits);
+            let thread = &mut self.threads[id];
+            if fired.is_none() && self.counter < until {
+                continue;
+            }
+            thread.cpu.x[0] = if fired.is_some() { 0 } else { TIMEOUT };
+            thread.cpu.x[1] = fired.unwrap_or(u32::MAX as u64);
+            thread.waits.clear();
+            thread.life = Life::Ready;
+        }
+    }
+
+    fn wait_sync(&mut self, id: usize, addr: u64, count: u64, timeout: i64) -> (u64, u64) {
+        let error = |code| (code, u64::from(u32::MAX));
+        if count > 64 {
+            return error(INVALID_SIZE);
+        }
+        let mut objects = Vec::with_capacity(count as usize);
+        for n in 0..count {
+            let Some(p) = addr.checked_add(n * 4) else {
+                return error(INVALID_ADDRESS);
+            };
+            let Ok(raw) = self.memory.bytes::<4>(p) else {
+                return error(INVALID_ADDRESS);
+            };
+            let Some(object) = self.objects.get(u32::from_le_bytes(raw)) else {
+                return error(INVALID_HANDLE);
+            };
+            if !matches!(
+                object,
+                Object::Event {
+                    writable: false,
+                    ..
+                } | Object::Signal(_)
+                    | Object::Thread(_)
+            ) {
+                return error(INVALID_HANDLE);
+            }
+            objects.push(object.clone());
+        }
+        if let Some(n) = self.signaled_index(&objects) {
+            return (0, n);
+        }
+        if timeout == 0 {
+            return error(TIMEOUT);
+        }
+        let thread = &mut self.threads[id];
+        if std::mem::take(&mut thread.cancel_pending) {
+            return error(CANCELLED);
+        }
+        thread.waits = objects;
+        thread.life = Life::Waiting(if timeout < 0 {
+            u64::MAX
+        } else {
+            self.counter.saturating_add(ticks(timeout as u64))
+        });
+        // Until wakeup the guest cannot observe the provisional result.
+        (0, 0)
+    }
+
     fn sync_request(&mut self, h: u32, addr: u64, size: usize) -> Result<u64> {
-        if !matches!(self.objects.get(h), Some(Object::Channel(_))) {
+        if !matches!(
+            self.objects.get(h),
+            Some(Object::Channel(_) | Object::Domain(_))
+        ) {
             return Ok(INVALID_HANDLE);
         }
         if size == 0 || size > 0x10000 {
@@ -60,29 +143,14 @@ impl Process {
         }
         let mut buf = vec![0; size];
         self.memory.read(addr, &mut buf)?;
-        let req = Request::decode(&buf, addr, false).map_err(|_| Error::Ipc)?;
-        let mut ids = None;
-        if matches!(self.objects.get(h), Some(Object::Channel(Service::Hid)))
-            && req.command_id == Some(102)
-        {
-            let (where_, length) = req.descriptors.input_buffer(0).ok_or(Error::Ipc)?;
-            if length == 0 || length > 40 || length % 4 != 0 {
-                return Err(Error::Ipc);
-            }
-            let mut list = Vec::new();
-            for off in (0..length).step_by(4) {
-                let id = u32::from_le_bytes(
-                    self.memory
-                        .bytes(where_.checked_add(off).ok_or(Error::Ipc)?)?,
-                );
-                if !matches!(id, 0..=7 | 0x10 | 0x20) {
-                    return Err(Error::Ipc);
-                }
-                list.push(id);
-            }
-            ids = Some(list);
-        }
-        let reply = self.services.route(&mut self.objects, h, addr, &buf, ids)?;
+        let reply = self.services.route(
+            &mut self.objects,
+            &mut self.memory,
+            h,
+            addr,
+            &buf,
+            self.counter,
+        )?;
         self.memory.write(addr, &reply)?;
         Ok(0)
     }
@@ -203,6 +271,14 @@ impl Process {
                         0
                     }
                 }
+                Some(Object::Signal(signal)) if svc != 0x11 => {
+                    if svc == 0x17 && !self.services.signaled(signal) {
+                        INVALID_STATE
+                    } else {
+                        self.services.clear(signal);
+                        0
+                    }
+                }
                 _ => INVALID_HANDLE,
             },
             0x13 | 0x14 => {
@@ -239,49 +315,32 @@ impl Process {
                 }
             }
             0x16 => {
-                if self.objects.close(x[0] as u32).is_some() {
+                if self.services.close(&mut self.objects, x[0] as u32) {
                     0
                 } else {
                     INVALID_HANDLE
                 }
             }
             0x18 => {
-                if x[2] > 64 {
-                    INVALID_SIZE
-                } else {
-                    let mut outcome = TIMEOUT;
-                    for n in 0..x[2] {
-                        let Some(p) = x[1].checked_add(n * 4) else {
-                            outcome = INVALID_ADDRESS;
-                            break;
-                        };
-                        let Ok(b) = self.memory.bytes::<4>(p) else {
-                            outcome = INVALID_ADDRESS;
-                            break;
-                        };
-                        let signalled = match self.objects.get(u32::from_le_bytes(b)) {
-                            Some(Object::Event {
-                                flag,
-                                writable: false,
-                            }) => flag.get(),
-                            Some(Object::Thread(t)) => ready(&self.threads[*t]),
-                            _ => {
-                                outcome = INVALID_HANDLE;
-                                break;
-                            }
-                        };
-                        if signalled && outcome != 0 {
-                            value = n;
-                            outcome = 0;
-                        }
-                    }
-                    // Blocking waits need the full synchronization manager.
-                    if outcome == TIMEOUT && x[3] != 0 {
-                        return Err(Error::Syscall(svc));
-                    }
-                    outcome
-                }
+                let (result, index) = self.wait_sync(i, x[1], x[2], x[3] as i64);
+                value = index;
+                result
             }
+            0x19 => match thread_index(self, i, x[0] as u32) {
+                Some(id) => {
+                    let t = &mut self.threads[id];
+                    if matches!(t.life, Life::Waiting(_)) {
+                        t.waits.clear();
+                        t.life = Life::Ready;
+                        t.cpu.x[0] = CANCELLED;
+                        t.cpu.x[1] = u32::MAX as u64;
+                    } else {
+                        t.cancel_pending = true
+                    }
+                    0
+                }
+                None => INVALID_HANDLE,
+            },
             0x1e => self.counter,
             0x1f => match self.memory.string(x[1], 12) {
                 Ok(name) if name == "sm:" => {

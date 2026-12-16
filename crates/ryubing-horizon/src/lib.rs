@@ -59,12 +59,15 @@ enum Life {
     New,
     Ready,
     Sleep(u64),
+    Waiting(u64),
     Dead,
 }
 struct Thread {
     cpu: Cpu,
     tls: u64,
     life: Life,
+    waits: Vec<Object>,
+    cancel_pending: bool,
     priority: u8,
     core: u8,
 }
@@ -186,6 +189,7 @@ impl Process {
             previous: None,
             exited: false,
         };
+        this.services.applet.program_id = Some(title_id);
         let handle = this.create_thread(pc, 0, STACK_TOP, priority, core)?;
         this.threads[0].cpu.x[1] = handle as u64;
         this.threads[0].life = Life::Ready;
@@ -218,6 +222,8 @@ impl Process {
             cpu,
             tls,
             life: Life::New,
+            waits: Vec::new(),
+            cancel_pending: false,
             priority,
             core,
         });
@@ -253,6 +259,7 @@ impl Process {
                     t.life = Life::Ready
                 }
             }
+            self.poll_waits();
             let n = self.threads.len();
             let Some(index) = (0..n)
                 .map(|off| (self.next + off) % n)
@@ -265,12 +272,12 @@ impl Process {
                 return self
                     .threads
                     .iter()
-                    .filter_map(|t| {
-                        if let Life::Sleep(at) = t.life {
-                            Some(at)
-                        } else {
-                            None
+                    .filter_map(|t| match t.life {
+                        Life::Sleep(at) => Some(at),
+                        Life::Waiting(at) => {
+                            Some(at.min(self.counter.saturating_add(COUNTER_HZ / 1000)))
                         }
+                        _ => None,
                     })
                     .min()
                     .map(Run::WaitingUntil)

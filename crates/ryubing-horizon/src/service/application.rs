@@ -1,0 +1,189 @@
+use super::*;
+use crate::{COUNTER_HZ, Process};
+use am::{Focus, Input, Notice, Output};
+
+/// One foreground application, one managed layer, and one display.
+/// No guest-supplied PID or service handle crosses the host boundary.
+const PID: u64 = 1;
+const LAYER: u64 = 1;
+pub(crate) struct Host {
+    pub display: vi::State,
+    pub active: bool,
+    pub vsync: bool,
+    pub buffer_free: bool,
+}
+impl Host {
+    pub(super) fn signaled(&self, e: vi::Event) -> bool {
+        match e {
+            vi::Event::DisplayVsync(id) => id == vi::DISPLAY_ID && self.vsync,
+            vi::Event::BufferFree(b) => self.display.binder_id() == Some(b) && self.buffer_free,
+        }
+    }
+    pub(super) fn clear(&mut self, e: vi::Event) {
+        match e {
+            vi::Event::DisplayVsync(_) => self.vsync = false,
+            vi::Event::BufferFree(_) => self.buffer_free = false,
+        }
+    }
+}
+impl am::Host for Host {
+    fn add_resource_user_id(&mut self, pid: u64) -> am::AmResult<i64> {
+        if pid != PID {
+            return Err(am::INVALID_PARAMETERS);
+        }
+        Ok(pid as i64)
+    }
+    fn create_layer(&mut self, pid: u64) -> am::AmResult<i64> {
+        if pid != PID {
+            return Err(am::INVALID_PARAMETERS);
+        }
+        self.display
+            .grant_managed_layer(LAYER)
+            .map_err(|_| am::NOT_AVAILABLE)?;
+        Ok(LAYER as i64)
+    }
+    fn set_render_layer(&mut self, id: i64) -> am::AmResult<()> {
+        if self.display.managed_layer_id() != u64::try_from(id).ok() {
+            return Err(am::OBJECT_INVALID);
+        }
+        self.active = true;
+        Ok(())
+    }
+    fn performance_mode(&mut self) -> am::AmResult<u32> {
+        // This guest is configured for docked mode.
+        Ok(1)
+    }
+}
+pub(super) fn new() -> am::Applet<Host> {
+    let host = Host {
+        display: vi::State::new(),
+        active: false,
+        vsync: false,
+        buffer_free: false,
+    };
+    let mut a = am::Applet::new(host, Focus::In, true);
+    a.resolution = Some((1280, 720));
+    a.language = Some(am::Language {
+        desired: *b"en-US\0\0\0",
+        desired_title: 0,
+        supported: 0,
+        codes: vec![*b"en-US\0\0\0"],
+    });
+    let _ = a.notify(Notice::FocusChanged(Focus::In));
+    a
+}
+impl Services {
+    pub(super) fn application(&mut self, id: am::Service, call: &mut Call<'_>) -> Result<Answer> {
+        let cmd = call.cmd;
+        let n = self.applet.inline_size(id, cmd);
+        let incoming = call.input(0, am::MAX_BUFFER)?;
+        let capacity = call.capacity(0, am::MAX_BUFFER)?;
+        let how = if id == am::ROOT {
+            let wire = call.req.descriptors.handles.as_ref().ok_or(Error::Ipc)?;
+            if wire.pid.is_none()
+                || wire.copy.as_slice() != [CURRENT_PROCESS]
+                || !wire.moved.is_empty()
+            {
+                return Err(Error::Ipc);
+            }
+            Input::Open { pid: PID }
+        } else if let Some(bytes) = &incoming {
+            Input::Send(bytes)
+        } else if capacity != 0 {
+            Input::Receive(capacity as u64)
+        } else {
+            Input::None
+        };
+        // Double-buffer layer creation would leave an orphaned first layer
+        // with our single-layer compositor. Reject before making any grants.
+        if cmd == 44 {
+            return Err(Error::Service("second display layer", cmd));
+        }
+        let result = self.applet.dispatch(id, cmd, call.inline(n)?, how);
+        let mut answer = Answer {
+            code: result.code,
+            data: result.data,
+            ..Answer::default()
+        };
+        match result.output {
+            Some(Output::Child(c)) => answer.child = Some(Object::Channel(Service::Application(c))),
+            Some(Output::Readable(e)) => answer.child = Some(Object::Signal(Signal::Applet(e))),
+            Some(Output::Buffer(b)) => call.put(0, &b)?,
+            None => {}
+        }
+        Ok(answer)
+    }
+    pub(super) fn display(&mut self, service: vi::Service, call: &mut Call<'_>) -> Result<Answer> {
+        let cmd = call.cmd;
+        let n = match (service, cmd) {
+            (vi::Service::Root, 0) => 4,
+            (vi::Service::ApplicationDisplay, 1010) => 64,
+            (vi::Service::ApplicationDisplay, 1020 | 1102 | 2021 | 5202) => 8,
+            (vi::Service::ApplicationDisplay, 2020) => 80,
+            (vi::Service::ApplicationDisplay, 2460) => 16,
+            (vi::Service::Relay, 0 | 1 | 3) => 12,
+            (vi::Service::Relay, 2) => 8,
+            _ => 0,
+        };
+        let input = call.input(0, vi::MAX_PARCEL_SIZE)?;
+        let room = call.capacity(0, vi::MAX_PARCEL_SIZE)?;
+        let ns = (u128::from(call.counter) * 1_000_000_000 / u128::from(COUNTER_HZ))
+            .min(i64::MAX as u128) as i64;
+        let result = self.applet.host.display.dispatch(
+            service,
+            cmd,
+            call.inline(n)?,
+            input.as_deref(),
+            room,
+            ns,
+        );
+        if result.failure.is_some() {
+            return Err(Error::Service("display", cmd));
+        }
+        call.put(0, &result.output)?;
+        let child = match (result.service, result.event) {
+            (Some(s), None) => Some(Object::Channel(Service::Display(s))),
+            (None, Some(e)) => Some(Object::Signal(Signal::Display(e))),
+            (None, None) => None,
+            _ => return Err(Error::Ipc),
+        };
+        Ok(Answer {
+            code: result.result,
+            data: result.inline,
+            child,
+        })
+    }
+}
+
+impl Process {
+    pub fn set_foreground(&mut self, foreground: bool) -> Result<()> {
+        let focus = if foreground { Focus::In } else { Focus::Out };
+        self.services
+            .applet
+            .notify(Notice::FocusChanged(focus))
+            .map_err(|_| Error::Resource)
+    }
+    pub fn request_exit(&mut self) -> Result<()> {
+        self.services
+            .applet
+            .notify(Notice::Exit)
+            .map_err(|_| Error::Resource)
+    }
+    pub fn display_refresh(&mut self) {
+        self.services.applet.host.vsync = true;
+    }
+    pub fn update_controllers(
+        &mut self,
+        hid: &mut ryubing_hid::Hid,
+        pads: &[ryubing_hid::Pad; 8],
+    ) -> Result<()> {
+        hid.docked = true;
+        hid.supported_styles = self.services.style;
+        for (i, enabled) in hid.supported_players.iter_mut().enumerate() {
+            let id = if i < 8 { i as u32 } else { 0x20 };
+            *enabled = self.services.active && self.services.ids.contains(&id);
+        }
+        hid.update(pads).map_err(|_| Error::Ipc)?;
+        self.set_input(hid.bytes())
+    }
+}

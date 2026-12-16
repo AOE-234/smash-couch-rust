@@ -524,6 +524,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ryubing-applet"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-audio"
 version = "0.1.0"
 
@@ -543,6 +547,13 @@ name = "ryubing-cpu-transfers"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-display"
+version = "0.1.0"
+dependencies = [
+ "ryubing-surface",
+]
+
+[[package]]
 name = "ryubing-dma"
 version = "0.1.0"
 
@@ -558,9 +569,14 @@ version = "0.1.0"
 name = "ryubing-horizon"
 version = "0.1.0"
 dependencies = [
+ "ryubing-applet",
+ "ryubing-audio",
+ "ryubing-audio-out",
  "ryubing-cpu",
+ "ryubing-display",
  "ryubing-dma",
  "ryubing-fifo",
+ "ryubing-hid",
  "ryubing-ipc",
  "ryubing-loader",
  "ryubing-nvmap",

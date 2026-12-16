@@ -46,6 +46,9 @@ impl<T> Handles<T> {
         let i = self.index(handle)?;
         self.entries.get_mut(&i).map(|(_, v)| v)
     }
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.values().map(|(_, object)| object)
+    }
     pub fn close(&mut self, handle: u32) -> Option<T> {
         let i = self.index(handle)?;
         self.entries.remove(&i).map(|(_, v)| v)

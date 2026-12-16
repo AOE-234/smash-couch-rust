@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "VI display sessions and Binder graphic buffer protocol from Ryubing."
+
+[dependencies]
+ryubing-surface = { path = "../ryubing-surface" }
