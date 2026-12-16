@@ -29,7 +29,7 @@ pub fn help(d: &Desktop, page: Page) {
     let (title, body) = match page {
         Page::Files => (
             "What are these three files?",
-            "Use only files you already have from your own Switch.\n\n1. The full game ends in .xci or .nsp. Leave it where it is. Reconnect its drive each time you play.\n\n2. The file named prod.keys belongs to your Switch. Keep it private.\n\n3. Firmware is the Switch system software. Keep it in its original ZIP.\n\nThe app copies the last two items into a new folder on this Mac. Nothing is uploaded. You can skip this and try your controllers now.",
+            "Use only files you already have from your own Switch.\n\n1. The full game ends in .xci or .nsp. Leave it where it is. Reconnect its drive each time you check it.\n\n2. The file named prod.keys belongs to your Switch. Keep it private.\n\n3. Firmware is the Switch system software. Keep it in its original ZIP.\n\nThe app copies the last two items into a new folder on this Mac. Nothing is uploaded. You can skip this and try your controllers now.",
         ),
         Page::Lobby | Page::Playing | Page::Connect(_) => return,
         Page::Home => (
@@ -71,20 +71,11 @@ pub fn draw(d: &Desktop, m: &App) {
             true,
         );
     }
-    if let Some(label) = m.working {
+    if let Some(task) = m.working {
+        let (label, detail) = task.instructions();
         v.label([39., 160., 782., 58.], "Just a moment", 35., 0.45, INK);
         v.label([39., 223., 785., 95.], label, 21., 0., MUTED);
-        v.label(
-            [39., 340., 764., 52.],
-            if m.page == Page::Home {
-                "The sample works in the background. You won’t see or hear it."
-            } else {
-                "Leave your drives connected until this step finishes."
-            },
-            16.,
-            0.,
-            ACCENT,
-        );
+        v.label([39., 340., 764., 52.], detail, 16., 0., ACCENT);
     } else {
         match m.page {
             Page::Home => home(v, m),
@@ -129,35 +120,52 @@ fn home(v: &mut Form, m: &App) {
         true,
     );
     v.panel([33., 337., 792., 111.], PANEL);
-    v.label(
-        [55., 353., 510., 30.],
-        if m.saved.ready() {
-            "Your three files are saved"
-        } else {
-            "Set up your files later"
-        },
-        20.,
-        0.36,
-        INK,
-    );
-    v.label(
-        [55., 388., 499., 49.],
-        "This preview can’t play the game yet. Keep your original Smash Couch app for playing.",
-        15.,
-        0.,
-        MUTED,
-    );
-    v.button(
-        [595., 369., 210., 44.],
-        if m.saved.ready() {
-            "Review files"
-        } else {
-            "Optional setup"
-        },
-        SETUP,
-        false,
-        m.can_setup(),
-    );
+    if m.saved.ready() {
+        v.label([55., 353., 384., 30.], "Your saved files", 20., 0.36, INK);
+        v.label(
+            [55., 388., 382., 52.],
+            "Check your game without a controller. This preview can’t play it yet.",
+            15.,
+            0.,
+            MUTED,
+        );
+        v.button(
+            [451., 369., 160., 44.],
+            "Review files",
+            SETUP,
+            false,
+            m.can_setup(),
+        );
+        v.button(
+            [619., 369., 186., 44.],
+            "Check game",
+            CHECK_GAME,
+            false,
+            m.can_setup(),
+        );
+    } else {
+        v.label(
+            [55., 353., 510., 30.],
+            "Set up your files later",
+            20.,
+            0.36,
+            INK,
+        );
+        v.label(
+            [55., 388., 499., 49.],
+            "This preview can’t play the game yet. Keep your original Smash Couch app for playing.",
+            15.,
+            0.,
+            MUTED,
+        );
+        v.button(
+            [595., 369., 210., 44.],
+            "Optional setup",
+            SETUP,
+            false,
+            m.can_setup(),
+        );
+    }
     let caption = if !m.note.is_empty() {
         m.note.as_str()
     } else if m.checking_setup() {
@@ -412,7 +420,17 @@ fn lobby(v: &mut Form, m: &App) {
         );
         v.label([52.,353.,748.,50.],"For Switch 2, choose Find Switch 2. To use both Joy-Con 2 as one controller, hold L on the left half and R on the right half before joining.",15.,0.,MUTED);
     }
-    v.label([35.,445.,781.,46.],if m.saved.ready(){"Your files are saved. You can check what the new player can read. Games aren’t playable yet."}else{"No files needed here. Use the original Mac preview when you want to play."},14.,0.,HINT);
+    v.label(
+        [35., 445., 781., 46.],
+        if m.saved.ready() {
+            "Check game reads your saved game without starting it. You don’t need to join first."
+        } else {
+            "No files needed here. Use the original Mac preview when you want to play."
+        },
+        14.,
+        0.,
+        HINT,
+    );
     v.button([26., 504., 94., 40.], "Home", HOME, false, true);
     v.button(
         [121., 504., 177., 40.],
@@ -443,9 +461,9 @@ fn lobby(v: &mut Form, m: &App) {
         v.button(
             [624., 504., 208., 40.],
             "Check game",
-            START,
+            CHECK_GAME,
             true,
-            s.can_launch,
+            m.can_setup(),
         );
     } else {
         v.button(

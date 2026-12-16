@@ -32,7 +32,7 @@ pub const PAIR: isize = 5;
 pub const SWITCH_TWO: isize = 6;
 pub const SOUND: isize = 7;
 pub const IMPORT: isize = 8;
-pub const START: isize = 9;
+pub const CHECK_GAME: isize = 9;
 pub const BACK: isize = 10;
 pub const GAME: isize = 11;
 pub const KEYS: isize = 12;
@@ -44,6 +44,43 @@ pub const CHECK_WAITING: isize = CHECK + 8;
 pub const FINISH_CHECK: isize = 59;
 pub const RESET_CHECK: isize = 60;
 pub const IDENTIFY: isize = 61;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Task {
+    Sample,
+    SaveFiles,
+    CheckGame,
+    OpenPlayer,
+}
+
+impl Task {
+    pub fn instructions(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Sample => (
+                "Trying a built-in sample. You don’t need to connect anything.",
+                "The sample works in the background. You won’t see or hear it.",
+            ),
+            Self::SaveFiles => (
+                "Saving your choices on this Mac…",
+                "Keep the drive connected. Your game stays in its original location.",
+            ),
+            Self::CheckGame => (
+                "Reading the startup information in your saved game…",
+                "Leave the drive connected. This step won’t start a game.",
+            ),
+            Self::OpenPlayer => (
+                "Opening the player…",
+                "Keep the drive connected until you’re back at the controller screen.",
+            ),
+        }
+    }
+}
+
+// Reading the startup details needs only the saved files. Only the lobby
+// may offer to start a standalone program. A separate alert confirms it.
+fn can_offer_program(page: Page, can_launch: bool, closing: bool) -> bool {
+    !closing && page == Page::Lobby && can_launch
+}
 
 type Work = Result<Completed, String>;
 enum Completed {
@@ -70,7 +107,7 @@ pub struct App {
     pub scene: Scene,
     pub test: Option<ButtonCheck>,
     new_press: bool,
-    pub working: Option<&'static str>,
+    pub working: Option<Task>,
     profile: Option<Arc<Profile>>,
     work: Option<JoinHandle<Work>>,
     session: Option<Session>,
@@ -250,13 +287,13 @@ impl App {
             }
         }
     }
-    fn background(&mut self, label: &'static str, job: impl FnOnce() -> Work + Send + 'static) {
+    fn background(&mut self, task: Task, job: impl FnOnce() -> Work + Send + 'static) {
         match std::thread::Builder::new()
             .name("check-files".into())
             .spawn(job)
         {
             Ok(worker) => {
-                self.working = Some(label);
+                self.working = Some(task);
                 self.work = Some(worker);
                 self.redraw = true;
             }
@@ -276,34 +313,30 @@ impl App {
             self.goto(Page::Lobby);
             return;
         }
-        self.background(
-            "Checking your files and saving a private copy…",
-            move || {
-                p.prepare()
-                    .and_then(|_| p.import(&selection))
-                    .map(Completed::Imported)
-                    .map_err(|e| e.to_string())
-            },
-        );
+        self.background(Task::SaveFiles, move || {
+            p.prepare()
+                .and_then(|_| p.import(&selection))
+                .map(Completed::Imported)
+                .map_err(|e| e.to_string())
+        });
     }
-    fn start(&mut self) {
+    fn check_game(&mut self) {
         if self.work.is_some() || self.session.is_some() || self.closing {
             return;
         }
-        if !self.lobby.can_launch() {
-            self.tell("Press a front button on your controller to join first.");
+        if !matches!(self.page, Page::Home | Page::Lobby) || self.checking_setup() {
             return;
         }
         if !self.saved.ready() {
             self.tell(
-                "Your controller is ready. You can try the buttons here without choosing files.",
+                "Choose Optional setup to check a game. You can try controllers without any files.",
             );
             return;
         }
         let Some(p) = self.profile.clone() else {
             return;
         };
-        self.background("Checking the game file…", move || inspect_player(&p));
+        self.background(Task::CheckGame, move || inspect_player(&p));
     }
     fn collect(&mut self, d: &Desktop) {
         if !self.work.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -329,7 +362,7 @@ impl App {
                 self.saved = status;
                 self.selected = Selections::default();
                 self.goto(Page::Lobby);
-                self.tell("Setup saved on this Mac. The Rust player is still in development.");
+                self.tell("Setup saved. Choose Check game now, even without a controller.");
             }
             Ok(Completed::CheckedGame(control)) => {
                 if !self.closing {
@@ -345,8 +378,13 @@ impl App {
                 }
             }
             Ok(Completed::Inspected(options)) => {
-                if !self.closing && self.lobby.can_launch() && d.confirm_open() {
-                    self.background("Opening the player…", move || {
+                if !can_offer_program(self.page, self.lobby.can_launch(), self.closing) {
+                    if !self.closing {
+                        d.message("Found a separate program",
+                          "This file contains a program for the preview player. Nothing was started.\n\nTo try it, choose Try controllers, join with a controller and choose Check game again. Only open programs you trust.");
+                    }
+                } else if d.confirm_open() {
+                    self.background(Task::OpenPlayer, move || {
                         Session::spawn(options)
                             .map(Completed::Started)
                             .map_err(|e| e.to_string())
@@ -481,17 +519,16 @@ impl App {
         };
         match tag {
             CHECK_PLAYER if self.page == Page::Home => {
-                self.background(
-                    "Trying a built-in sample. You don’t need to connect anything.",
-                    || crate::sample::check().map(|_| Completed::Sample),
-                );
+                self.background(Task::Sample, || {
+                    crate::sample::check().map(|_| Completed::Sample)
+                });
             }
             HELP if self.page == Page::Lobby => self.goto(Page::Connect(Guide::FIRST)),
             HOME | ESCAPE => self.goto(Page::Home),
             RETURN => match self.page {
                 Page::Home => self.goto(Page::Lobby),
                 Page::Files => self.import(),
-                Page::Lobby => self.start(),
+                Page::Lobby => self.check_game(),
                 _ => {}
             },
             CONTROLLERS => self.goto(Page::Lobby),
@@ -533,7 +570,7 @@ impl App {
             }
             GAME | KEYS | FIRMWARE => self.choose(d, tag),
             IMPORT => self.import(),
-            START => self.start(),
+            CHECK_GAME => self.check_game(),
             _ if (EDIT..EDIT + 8).contains(&tag) => {
                 let i = (tag - EDIT) as usize;
                 if let Some(name) =
@@ -676,7 +713,7 @@ impl App {
                 match event {
                     Action::Joined { .. } | Action::Paired { .. } => self.play(LobbyTone::Join),
                     Action::Left { .. } => self.play(LobbyTone::Leave),
-                    Action::Start if active => self.start(),
+                    Action::Start if active => self.check_game(),
                     Action::Return if front => self.stop(),
                     Action::Return => {}
                     Action::TooSoon => {
@@ -755,11 +792,8 @@ fn inspect_player(profile: &Profile) -> Work {
             })?;
         return Ok(Completed::CheckedGame(details.control));
     }
-    if partition.get("main.npdm").is_none() || partition.get("main").is_none() {
-        return Err(
-            "The Rust player cannot open this file yet. Your original file is safe.".into(),
-        );
-    }
+    partition.inspect_program(&mut file)
+        .map_err(|_|"The player can’t read the startup information in this file. Check that you chose the full game. Your original file is safe.".to_owned())?;
     Ok(Completed::Inspected(LaunchOptions {
         root: gate.root,
         runtime_app: gate.app,
@@ -767,4 +801,38 @@ fn inspect_player(profile: &Profile) -> Work {
         seed_sha256: gate.seed_sha256.to_owned(),
         player_count: SLOT_COUNT,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_file_check_at_home_cannot_start_a_program_even_with_a_joined_pad() {
+        for page in [
+            Page::Home,
+            Page::Files,
+            Page::Connect(Guide::FIRST),
+            Page::Playing,
+            Page::Lobby,
+        ] {
+            for joined in [false, true] {
+                for closing in [false, true] {
+                    assert_eq!(
+                        can_offer_program(page, joined, closing),
+                        (page, joined, closing) == (Page::Lobby, true, false)
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn progress_instructions_match_what_is_open() {
+        let (sample, hint) = Task::Sample.instructions();
+        assert!(sample.contains("sample") && !hint.contains("drive"));
+        for task in [Task::CheckGame, Task::SaveFiles, Task::OpenPlayer] {
+            let (_, hint) = task.instructions();
+            assert!(hint.contains("drive"));
+        }
+        assert!(Task::CheckGame.instructions().1.contains("won’t start"));
+    }
 }

@@ -16,7 +16,7 @@ Choose Home, then Check player. A short sample checks eight pretend controllers,
 
 Optional setup
 
-Only use files from your own Switch. The game stays where you choose it. Keep your game, keys and system software private. Check game only looks at startup information for a retail game.
+Only use files from your own Switch. The game stays where you choose it. Keep your game, keys and system software private. After setup, choose Check game on Home. It reads the game’s startup information. You don’t need a controller for this step.
 
 This is a local review copy. Apple hasn’t notarized it. If your Mac blocks it, leave it closed.
 

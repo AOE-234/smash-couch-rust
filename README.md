@@ -16,7 +16,7 @@ You can try the first two options without a game, keys or system software.
 
 **Need help connecting?** Open **Try controllers → Pairing help** and choose your controller. You can also [look it up here](docs/CONTROLLERS.md).
 
-After setup, join with a controller and choose **Check game**. When the player recognizes a base game, it can show the title and version if the file includes them. This check stops before gameplay.
+After setup, choose **Check game** on Home or the controller screen. You don’t need to connect a controller first. When the player recognizes a base game, it can show the title and version if the file includes them. This check stops before gameplay.
 
 Keep your current app and saves. The Rust preview uses a separate folder and leaves the original game file in place. Never share your game, keys, system software or private setup folder.
 
