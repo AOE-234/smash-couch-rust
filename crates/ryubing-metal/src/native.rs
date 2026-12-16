@@ -1,5 +1,6 @@
 //! Native Metal implementation of the screen-copy path in MetalRenderer,
 //! Window, Pipeline and Blit.metal. No host graphics backend is substituted.
+mod triangles;
 use crate::{Crop, Error, Frame, Result};
 use block2::RcBlock;
 use objc2::{
@@ -15,6 +16,7 @@ use objc2_quartz_core::{
 };
 use std::cell::RefCell;
 use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
+pub use triangles::guest_graphics;
 
 type Object<T> = Retained<ProtocolObject<T>>;
 type Command = Object<dyn MTLCommandBuffer>;

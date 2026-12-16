@@ -720,6 +720,12 @@ version = "0.1.0"
 [[package]]
 name = "ryubing-draw"
 version = "0.1.0"
+dependencies = [
+ "ryubing-color",
+ "ryubing-dma",
+ "ryubing-shader-msl",
+ "ryubing-texture",
+]
 
 [[package]]
 name = "ryubing-fifo"
@@ -743,6 +749,7 @@ dependencies = [
  "ryubing-cpu",
  "ryubing-display",
  "ryubing-dma",
+ "ryubing-draw",
  "ryubing-fifo",
  "ryubing-hid",
  "ryubing-ipc",
@@ -781,6 +788,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "objc2-quartz-core",
+ "ryubing-draw",
  "ryubing-texture",
  "thiserror",
 ]

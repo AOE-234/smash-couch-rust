@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Native Apple Metal renderer and texture staging from Ryubing"
 
 [dependencies]
+ryubing-draw = {path="../ryubing-draw"}
 ryubing-texture = {path="../ryubing-texture"}
 thiserror = "2"
 

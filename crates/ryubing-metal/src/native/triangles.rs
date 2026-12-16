@@ -1,0 +1,298 @@
+//! Restricted guest draw path following MetalRenderer and Pipeline.
+//! Keep its offscreen command queue separate from the window's presentation
+//! link. Only the checked Maxwell translator supplies shader text.
+use super::*;
+use ryubing_draw::render::{self, Backend, Pass};
+
+const MAX_PIPELINES: usize = 16;
+const VERTEX_STRIDE: usize = 32;
+type Pipeline = Object<dyn MTLRenderPipelineState>;
+
+struct Cached {
+    source: String,
+    bgra: bool,
+    mask: u8,
+    pipeline: Pipeline,
+}
+
+#[derive(Default)]
+struct Raster {
+    device: Option<Device>,
+    pipelines: VecDeque<Cached>,
+    // A shared texture returns here only after confirmed GPU completion.
+    target: Option<Object<dyn MTLTexture>>,
+}
+/// Construction is lazy. Programs that only copy images never pay for
+/// a second Metal queue, nor do they submit a guest draw.
+pub fn guest_graphics() -> Box<dyn Backend> {
+    Box::new(Raster::default())
+}
+
+fn format(pass: &Pass<'_>) -> MTLPixelFormat {
+    if pass.bgra() {
+        MTLPixelFormat::BGRA8Unorm
+    } else {
+        MTLPixelFormat::RGBA8Unorm
+    }
+}
+fn write_mask(value: u8) -> MTLColorWriteMask {
+    let mut mask = MTLColorWriteMask::empty();
+    for (bit, channel) in [
+        MTLColorWriteMask::Red,
+        MTLColorWriteMask::Green,
+        MTLColorWriteMask::Blue,
+        MTLColorWriteMask::Alpha,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if value & (1 << bit) != 0 {
+            mask |= channel;
+        }
+    }
+    mask
+}
+fn pipeline(device: &Device, pass: &Pass<'_>) -> Result<Pipeline> {
+    let program = pass.program();
+    let options = MTLCompileOptions::new();
+    if objc2::available!(macos = 15.0) {
+        options.setMathMode(MTLMathMode::Safe);
+    } else {
+        // The minimum supported Mac system (14) predates setMathMode.
+        #[allow(deprecated)]
+        options.setFastMathEnabled(false);
+    }
+    let library = device
+        .native
+        .newLibraryWithSource_options_error(&NSString::from_str(program.source()), Some(&options))
+        .map_err(|_| Error::Shader)?;
+    let vertex = library
+        .newFunctionWithName(&NSString::from_str("vertexMain"))
+        .ok_or(Error::Shader)?;
+    let fragment = library
+        .newFunctionWithName(&NSString::from_str("fragmentMain"))
+        .ok_or(Error::Shader)?;
+    let desc = MTLRenderPipelineDescriptor::new();
+    desc.setVertexFunction(Some(&vertex));
+    desc.setFragmentFunction(Some(&fragment));
+    // SAFETY: Only color attachment zero is selected.
+    let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setPixelFormat(format(pass));
+    color.setWriteMask(write_mask(pass.mask()));
+    if program.needs_position() || program.needs_color() {
+        let layout = MTLVertexDescriptor::new();
+        // SAFETY: Attributes 0 and 1 are disjoint float4 values within each
+        // validated 32-byte vertex in buffer zero. No indexing or instancing.
+        unsafe {
+            let buffer = layout.layouts().objectAtIndexedSubscript(0);
+            buffer.setStride(VERTEX_STRIDE);
+            buffer.setStepFunction(MTLVertexStepFunction::PerVertex);
+            buffer.setStepRate(1);
+            for (i, active) in [program.needs_position(), program.needs_color()]
+                .into_iter()
+                .enumerate()
+            {
+                if active {
+                    let attr = layout.attributes().objectAtIndexedSubscript(i);
+                    attr.setFormat(MTLVertexFormat::Float4);
+                    attr.setOffset(i * 16);
+                    attr.setBufferIndex(0);
+                }
+            }
+        }
+        desc.setVertexDescriptor(Some(&layout));
+    }
+    device
+        .native
+        .newRenderPipelineStateWithDescriptor_error(&desc)
+        .map_err(|_| Error::Shader)
+}
+
+fn vertex_bytes(pass: &Pass<'_>) -> Result<Vec<u8>> {
+    let verts = pass.vertices();
+    if verts.is_empty()
+        || !verts.len().is_multiple_of(3)
+        || verts.len() > ryubing_draw::MAX_OUTPUT_VERTICES as usize
+    {
+        return Err(Error::Extent);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(verts.len() * VERTEX_STRIDE)
+        .map_err(|_| Error::Allocation)?;
+    for vertex in verts {
+        for n in vertex.position.into_iter().chain(vertex.color) {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+    Ok(data)
+}
+
+impl Raster {
+    fn prepared(&mut self, pass: &Pass<'_>) -> Result<Pipeline> {
+        if let Some(i) = self.pipelines.iter().position(|p| {
+            p.bgra == pass.bgra() && p.mask == pass.mask() && p.source == pass.program().source()
+        }) {
+            let entry = self.pipelines.remove(i).ok_or(Error::Shader)?;
+            let pipeline = entry.pipeline.clone();
+            self.pipelines.push_front(entry);
+            return Ok(pipeline);
+        }
+        if self.device.is_none() {
+            self.device = Some(Device::open()?);
+        }
+        let pipeline = pipeline(self.device.as_ref().ok_or(Error::Device)?, pass)?;
+        if self.pipelines.len() == MAX_PIPELINES {
+            self.pipelines.pop_back();
+        }
+        self.pipelines.push_front(Cached {
+            source: pass.program().source().into(),
+            bgra: pass.bgra(),
+            mask: pass.mask(),
+            pipeline: pipeline.clone(),
+        });
+        Ok(pipeline)
+    }
+
+    fn submit(&mut self, job: &Pass<'_>, pixels: &mut [u8]) -> Result<()> {
+        let [width, height] = job.extent().map(|v| v as usize);
+        let [x, y, w, h] = job.scissor().map(|v| v as usize);
+        if pixels.len() != job.target_size()
+            || pixels.is_empty()
+            || w == 0
+            || h == 0
+            || x.checked_add(w).is_none_or(|r| r > width)
+            || y.checked_add(h).is_none_or(|b| b > height)
+        {
+            return Err(Error::Extent);
+        }
+        let state = self.prepared(job)?;
+        let device = self.device.as_ref().ok_or(Error::Device)?;
+        let fmt = format(job);
+        let texture = if let Some(previous) = self.target.take()
+            && previous.width() == width
+            && previous.height() == height
+            && previous.pixelFormat() == fmt
+        {
+            previous
+        } else {
+            // SAFETY: The checked attachment uses a single 2D color surface
+            // with one RGBA or BGRA texel per four bytes.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    fmt, width, height, false,
+                )
+            };
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::RenderTarget);
+            device
+                .native
+                .newTextureWithDescriptor(&desc)
+                .ok_or(Error::Allocation)?
+        };
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        let ptr = NonNull::new(pixels.as_mut_ptr().cast::<c_void>()).ok_or(Error::Short)?;
+        // SAFETY: The slice is the complete width * height * 4 linear
+        // staging buffer and remains alive through the immediate copy.
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, job.row_bytes())
+        }
+        let vertices = if job.program().needs_position() || job.program().needs_color() {
+            Some(device.make_buffer(&vertex_bytes(job)?)?)
+        } else {
+            None
+        };
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: Index zero is always present on a color pass descriptor.
+        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(&texture));
+        color.setLoadAction(MTLLoadAction::Load);
+        color.setStoreAction(MTLStoreAction::Store);
+        let command = device.command()?;
+        let encoder = command
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or(Error::Command)?;
+        encoder.setRenderPipelineState(&state);
+        encoder.setViewport(MTLViewport {
+            originX: 0.,
+            originY: 0.,
+            width: width as f64,
+            height: height as f64,
+            znear: 0.,
+            zfar: 1.,
+        });
+        encoder.setScissorRect(MTLScissorRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+        // SAFETY: The buffer, when requested by this shader, contains an
+        // exact record for every vertex. The command retains its resources.
+        unsafe {
+            if let Some(buffer) = vertices.as_ref() {
+                encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
+            }
+            encoder.drawPrimitives_vertexStart_vertexCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                job.vertices().len(),
+            );
+        }
+        encoder.endEncoding();
+        // The following guest command may immediately read or reuse the
+        // target. Do not expose an uncompleted render or spin on the CPU.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let completion = RcBlock::new(
+            move |_command: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let _ = tx.try_send(());
+            },
+        );
+        // SAFETY: Metal retains a copied block whose only capture is a
+        // thread-safe sender. No pointer to the guest or pixels escapes.
+        unsafe {
+            command.addCompletedHandler(RcBlock::as_ptr(&completion));
+        }
+        command.commit();
+        if rx.recv_timeout(std::time::Duration::from_secs(2)).is_err()
+            || command.status() != MTLCommandBufferStatus::Completed
+        {
+            return Err(Error::Command);
+        }
+        // SAFETY: The CPU now has exclusive access to the completed shared
+        // texture. The checked output region and row stride are unchanged.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(ptr, job.row_bytes(), region, 0)
+        }
+        self.target = Some(texture);
+        Ok(())
+    }
+}
+impl Backend for Raster {
+    fn triangles(&mut self, pass: &Pass<'_>, pixels: &mut [u8]) -> render::Result<()> {
+        self.submit(pass, pixels).map_err(|e| match e {
+            Error::Shader => "Metal could not compile this game’s graphics program.",
+            Error::Device => "A Metal device is required to draw this image.",
+            _ => "The graphics operation did not complete. The game image was left unchanged.",
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn color_channels_use_the_metal_bit_order() {
+        for mask in 0..16u8 {
+            assert_eq!(
+                write_mask(mask).bits(),
+                usize::from(mask.reverse_bits() >> 4)
+            );
+        }
+    }
+}

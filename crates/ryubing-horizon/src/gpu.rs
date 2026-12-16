@@ -3,7 +3,11 @@
 //! Unsupported engines stop the batch rather than claiming a completed draw.
 use super::memory::{AddressSpace, Permissions, State};
 use ryubing_cpu::Memory;
-use ryubing_dma as dma;
+use ryubing_dma::{self as dma, GuestMemory};
+use ryubing_draw::{
+    State as DrawState,
+    render::{Backend, Cache, Job, MAX_PROGRAM_BYTES},
+};
 use ryubing_fifo::{self as fifo, Bus, Engine};
 use ryubing_nvmap::{Backing, Driver, GpfifoEntry};
 use ryubing_surface::{BufferQueue, Frame, Rect, transform};
@@ -84,6 +88,29 @@ struct Mmu<'a> {
     timestamp: u64,
 }
 impl Mmu<'_> {
+    /// Read only a bounded shader window within one current GPU mapping.
+    /// Re-read on subsequent draws so code replacement invalidates a hit.
+    fn program(&mut self, addr: u64) -> fifo::Result<Vec<u8>> {
+        let fail = fifo::Error::Bus("The shader is not mapped in graphics memory.");
+        if addr & 7 != 0 {
+            return Err(fail);
+        }
+        let Some(view) = self.driver.mapping(addr) else {
+            return Err(fail);
+        };
+        let Some(length) = view
+            .offset
+            .checked_add(view.size)
+            .and_then(|end| end.checked_sub(addr))
+        else {
+            return Err(fail);
+        };
+        let n = length.min(MAX_PROGRAM_BYTES as u64) as usize;
+        self.check(addr, n, dma::Access::Read).map_err(convert)?;
+        let mut data = vec![0; n];
+        self.read(addr, &mut data).map_err(convert)?;
+        Ok(data)
+    }
     fn access(&self, gpu: u64, n: usize, how: dma::Access) -> dma::Result<u64> {
         self.driver
             .translate(gpu, n as u64, |b| authorized(self.memory, b))
@@ -155,7 +182,50 @@ impl dma::GuestMemory for Mmu<'_> {
 }
 
 type Upload = dma::InlineToMemory<Box<[u8]>>;
+struct Drawing {
+    registers: DrawState,
+    programs: Cache,
+    host: Option<Box<dyn Backend>>,
+}
+impl Drawing {
+    fn issue(
+        &mut self,
+        offset: u32,
+        value: u32,
+        color: &ryubing_color::ThreeD,
+        mmu: &mut Mmu<'_>,
+    ) -> fifo::Result<()> {
+        let Some(draw) = self
+            .registers
+            .write(offset, value)
+            .map_err(|_| fifo::Error::Bus("Unsupported vertex or draw configuration."))?
+        else {
+            return Ok(());
+        };
+        let Some(target) = color.draw_target().map_err(convert)? else {
+            return Ok(());
+        };
+        let host = self.host.as_mut().ok_or(fifo::Error::Bus(
+            "Drawing needs the native graphics backend.",
+        ))?;
+        let vertex = mmu.program(draw.vertex_shader)?;
+        let fragment = mmu.program(draw.fragment_shader)?;
+        self.programs
+            .execute(
+                Job {
+                    draw: &draw,
+                    target,
+                    vertex: &vertex,
+                    fragment: &fragment,
+                },
+                mmu,
+                host.as_mut(),
+            )
+            .map_err(fifo::Error::Bus)
+    }
+}
 struct Devices<'a> {
+    draw: &'a mut Drawing,
     mmu: Mmu<'a>,
     transfer: &'a mut dma::Dma,
     copy: &'a mut ryubing_twod::TwoD,
@@ -173,8 +243,8 @@ fn sync_error(e: sync::Error) -> fifo::Error {
     }
 }
 fn host_command(c: sync::Command) -> sync::Result<()> {
-    // This software path writes directly to the same checked guest pages.
-    // It never has outstanding draws or dirty host mirrors to flush.
+    // Draw and transfer backends finish writing the checked guest pages
+    // before returning. There are no pending host mirrors to flush.
     match c {
         sync::Command::SetShadowRamControl(mode) if mode != 2 => Err(sync::Error::Host(
             "MME shadow recording or replay is unavailable.",
@@ -193,6 +263,14 @@ impl Bus for Devices<'_> {
                 .copy
                 .read(offset)
                 .map_err(|_| fifo::Error::Bus("Unsupported 2D register.")),
+            Engine::ThreeD
+                if DrawState::handles(offset) && offset != ryubing_color::reg::RENDER_CONDITION =>
+            {
+                self.draw
+                    .registers
+                    .read(offset)
+                    .ok_or(fifo::Error::Bus("The draw register is unavailable."))
+            }
             Engine::ThreeD => self.color.read(offset).map_err(convert),
             Engine::InlineToMemory => self.inline.read(offset).map_err(convert),
             Engine::Fifo => self.control.read(offset).map_err(sync_error),
@@ -213,6 +291,11 @@ impl Bus for Devices<'_> {
                 .control
                 .write(offset, value, &mut self.mmu, self.points, &mut host_command)
                 .map_err(sync_error),
+            Engine::ThreeD
+                if DrawState::handles(offset) && offset != ryubing_color::reg::RENDER_CONDITION =>
+            {
+                self.draw.issue(offset, value, self.color, &mut self.mmu)
+            }
             Engine::ThreeD => self.color.write(offset, value, &mut self.mmu).map_err(|_| {
                 fifo::Error::Bus("The requested 3D operation or color target is unavailable.")
             }),
@@ -239,6 +322,7 @@ impl Bus for Devices<'_> {
 
 /// Long-lived method state. Allocate only when a channel first submits work.
 pub struct Channel {
+    draw: Drawing,
     processor: fifo::Processor,
     transfer: dma::Dma,
     copy: ryubing_twod::TwoD,
@@ -255,6 +339,11 @@ fn bytes(n: usize) -> Result<Vec<u8>> {
 impl Channel {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            draw: Drawing {
+                registers: DrawState::at_reset(),
+                programs: Cache::default(),
+                host: None,
+            },
             processor: fifo::Processor::new()?,
             copy: ryubing_twod::TwoD::new(MAX_TRANSFER as u64),
             color: ryubing_color::ThreeD::new(MAX_TRANSFER as u64),
@@ -262,6 +351,9 @@ impl Channel {
             inline: Upload::new(bytes(MAX_INLINE)?.into_boxed_slice()),
             control: sync::State::new(),
         })
+    }
+    pub(crate) fn graphics(&mut self, backend: Box<dyn Backend>) {
+        self.draw.host = Some(backend);
     }
     pub(crate) fn submit(
         &mut self,
@@ -298,6 +390,7 @@ impl Channel {
             timestamp: counter.saturating_mul(32),
         };
         let mut bus = Devices {
+            draw: &mut self.draw,
             mmu,
             transfer: &mut self.transfer,
             color: &mut self.color,
@@ -546,11 +639,10 @@ mod tests {
         assert_eq!(dev.write(LAUNCH, 1, &mut mem), Err(dma::Error::Overlap));
         assert_eq!(m.bytes::<1>(2 * PAGE).unwrap(), [0]);
     }
-    #[test]
-    fn fifo_clears_and_copies_rgba_without_accessing_a_host_device() {
+    fn mapped_fixture(total: u64) -> (AddressSpace, Driver, u64) {
         use ryubing_nvmap::{Allocation, MapRequest};
         let mut memory = AddressSpace::new();
-        let total = PAGE * 3;
+
         memory
             .map(PAGE, total, State::Heap, Permissions::ReadWrite)
             .unwrap();
@@ -584,6 +676,169 @@ mod tests {
                 valid,
             )
             .unwrap();
+        (memory, driver, base)
+    }
+
+    // A deterministic recorder, not a GPU. Verify the actual request that
+    // reaches the native boundary and exercise texture round-trip separately.
+    struct Recorder {
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        fail: bool,
+    }
+    impl Backend for Recorder {
+        fn triangles(
+            &mut self,
+            pass: &ryubing_draw::render::Pass<'_>,
+            bytes: &mut [u8],
+        ) -> ryubing_draw::render::Result<()> {
+            self.calls.set(self.calls.get() + 1);
+            assert_eq!(pass.extent(), [32, 8]);
+            assert_eq!(pass.scissor(), [0, 0, 32, 8]);
+            assert_eq!(pass.vertices().len(), 3);
+            assert_eq!(pass.vertices()[2].position, [0., 1., 0., 1.]);
+            assert_eq!(pass.vertices()[1].color, [0., 1., 0., 1.]);
+            assert_eq!(pass.mask(), 15);
+            assert_eq!(pass.program().lengths(), [136, 136]);
+            assert!(
+                pass.program()
+                    .source()
+                    .contains("fragment FragmentOut fragmentMain")
+            );
+            assert_eq!(bytes.len(), 32 * 8 * 4);
+            bytes[64..68].copy_from_slice(&[17, 34, 51, 68]);
+            if self.fail {
+                return Err("Stopped in test backend.");
+            }
+            Ok(())
+        }
+    }
+    fn shader(stage: u32, words: [u64; 5]) -> Vec<u8> {
+        let mut b = vec![0; 80];
+        b[0..4].copy_from_slice(&(stage << 10).to_le_bytes());
+        if stage == 5 {
+            b[72] = 0xf;
+        }
+        for packet in words.chunks(3) {
+            b.extend_from_slice(&0u64.to_le_bytes());
+            for &word in packet {
+                b.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        b
+    }
+    #[test]
+    fn real_fifo_registers_fetch_checked_shaders_vertices_and_tiled_pixels() {
+        let (mut memory, driver, base) = mapped_fixture(5 * PAGE);
+        let target = base + 4 * PAGE;
+        let vb = base + 3 * PAGE;
+        let vertex = shader(
+            1,
+            [
+                0xefd9_ff80_0807_ff04,
+                0xeff1_ff80_0707_ff04,
+                0xefd9_ff80_0907_ff04,
+                0xeff1_ff80_0807_ff04,
+                0xe300_0000_0007_000f,
+            ],
+        );
+        let fragment = shader(
+            5,
+            [
+                0xe003_ff88_0ff7_ff00,
+                0xe003_ff88_4ff7_ff01,
+                0xe003_ff88_8ff7_ff02,
+                0xe003_ff88_cff7_ff03,
+                0xe300_0000_0007_000f,
+            ],
+        );
+        memory.write(2 * PAGE, &vertex).unwrap();
+        memory.write(3 * PAGE, &fragment).unwrap();
+        let verts: [f32; 18] = [
+            -1., -1., 1., 0., 0., 1., 1., -1., 0., 1., 0., 1., 0., 1., 0., 0., 1., 1.,
+        ];
+        let bytes: Vec<_> = verts.into_iter().flat_map(f32::to_le_bytes).collect();
+        memory.write(4 * PAGE, &bytes).unwrap();
+        // The marker is padding, outside the visible rows of the first GOB.
+        memory.write(5 * PAGE + 512, &[0xab; 4]).unwrap();
+        let mut words = Vec::new();
+        for (reg, value) in [
+            (0x37cu32, 1),
+            (0x800, (target >> 32) as u32),
+            (0x804, target as u32),
+            (0x808, 32),
+            (0x80c, 8),
+            (0x810, 0xd5),
+            (0x814, 0x20),
+            (0x818, 1),
+            (0xff4, 32 << 16),
+            (0xff8, 8 << 16),
+            (0x121c, 1),
+            (0x1a00, 0x1111),
+            (0x1608, (base >> 32) as u32),
+            (0x160c, base as u32),
+            (0x2044, PAGE as u32),
+            (0x2140, 1),
+            (0x2144, 2 * PAGE as u32),
+            (0x1160, 0x3880_0000),
+            (0x1164, 0x3820_0400),
+            (0x1c00, 0x1018),
+            (0x1c04, (vb >> 32) as u32),
+            (0x1c08, vb as u32),
+            (0x1c0c, 0),
+            (0x1f00, ((vb + 71) >> 32) as u32),
+            (0x1f04, (vb + 71) as u32),
+            (0x1618, 4),
+            (0xd74, 0),
+            (0xd78, 3),
+            (0x1614, 0),
+        ] {
+            words.extend_from_slice(&((1u32 << 29) | (1 << 16) | (reg >> 2)).to_le_bytes());
+            words.extend_from_slice(&value.to_le_bytes());
+        }
+        memory.write(PAGE, &words).unwrap();
+        let entry = GpfifoEntry(base | ((words.len() as u64 / 4) << 42));
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut channel = Channel::new().unwrap();
+        let run = |ch: &mut Channel, mem: &mut AddressSpace| {
+            ch.submit(
+                &driver,
+                mem,
+                entry,
+                0,
+                &mut Work::default(),
+                &mut sync::Syncpoints::new(),
+            )
+        };
+        channel.graphics(Box::new(Recorder {
+            calls: count.clone(),
+            fail: true,
+        }));
+        assert!(run(&mut channel, &mut memory).is_err());
+        assert_eq!(count.get(), 1);
+        assert_eq!(memory.bytes::<4>(5 * PAGE + 2048).unwrap(), [0; 4]);
+        let mut channel = Channel::new().unwrap();
+        channel.graphics(Box::new(Recorder {
+            calls: count.clone(),
+            fail: false,
+        }));
+        for _ in 0..2 {
+            run(&mut channel, &mut memory).unwrap();
+        }
+        assert_eq!(count.get(), 3);
+        assert_eq!(
+            memory.bytes::<4>(5 * PAGE + 2048).unwrap(),
+            [17, 34, 51, 68]
+        );
+        assert_eq!(memory.bytes::<4>(5 * PAGE + 512).unwrap(), [0xab; 4]);
+        // Same address, different shader. It must not reuse the old program.
+        memory.write(3 * PAGE + 88, &[0; 8]).unwrap();
+        assert!(run(&mut channel, &mut memory).is_err());
+        assert_eq!(count.get(), 3);
+    }
+
+    #[test]
+    fn fifo_clears_and_copies_rgba_without_accessing_a_host_device() {
+        let (mut memory, driver, base) = mapped_fixture(3 * PAGE);
         let src = base + PAGE;
         let dst = base + 2 * PAGE;
         let mut words = Vec::new();

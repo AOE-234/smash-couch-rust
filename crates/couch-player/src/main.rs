@@ -50,6 +50,8 @@ impl Player {
         };
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let mut process = Process::load_at(image, epoch.as_secs().try_into()?)?;
+        #[cfg(target_os = "macos")]
+        process.install_graphics(ryubing_metal::guest_graphics)?;
         let hid = Hid::new();
         process.set_input(hid.bytes())?;
         Ok(Self {

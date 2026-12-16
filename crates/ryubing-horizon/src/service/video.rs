@@ -9,8 +9,10 @@ use ryubing_nvdrv::{self as nv, Nv, NvResult};
 use ryubing_nvmap::{Backing, Driver, GpfifoEntry};
 use std::num::NonZeroU64;
 
+type CreateBackend = fn() -> Box<dyn ryubing_draw::render::Backend>;
 #[derive(Default)]
 pub(crate) struct Video {
+    graphics: Option<CreateBackend>,
     pub(super) device: nv::NvDrv,
     points: ryubing_sync::Syncpoints,
     pub(super) refreshes: u64,
@@ -25,6 +27,7 @@ impl Video {
     }
 }
 struct Context<'a> {
+    graphics: Option<CreateBackend>,
     transfer: Option<u64>,
     memory: &'a mut AddressSpace,
     channel: &'a mut Option<Channel>,
@@ -48,7 +51,11 @@ impl nv::Host for Context<'_> {
     }
     fn submit(&mut self, driver: &Driver, entry: GpfifoEntry) -> Nv<()> {
         if self.channel.is_none() {
-            *self.channel = Some(Channel::new().map_err(|_| NvResult::InsufficientMemory)?)
+            let mut channel = Channel::new().map_err(|_| NvResult::InsufficientMemory)?;
+            if let Some(create) = self.graphics {
+                channel.graphics(create());
+            }
+            *self.channel = Some(channel);
         }
         let channel = self.channel.as_mut().ok_or(NvResult::InvalidState)?;
         channel
@@ -104,6 +111,7 @@ impl Services {
             extra_capacity: call.capacity(1, 1024 * 1024)?,
         };
         let mut host = Context {
+            graphics: self.video.graphics,
             transfer,
             memory: call.memory,
             channel: &mut self.video.channel,
@@ -133,6 +141,16 @@ fn due(input: &ryubing_surface::QueueInput, now_ns: u64, elapsed_refreshes: u64)
 }
 
 impl Process {
+    /// Install a lazy backend factory before guest execution. Constructing
+    /// a guest does not open a graphics device.
+    pub fn install_graphics(&mut self, create: CreateBackend) -> Result<()> {
+        let video = &mut self.services.video;
+        if video.channel.is_some() || video.graphics.is_some() {
+            return Err(Error::Resource);
+        }
+        video.graphics = Some(create);
+        Ok(())
+    }
     pub fn picture(&mut self) -> Result<Option<Scanout>> {
         let host = &mut self.services.applet.host;
         if !host.active {
@@ -203,6 +221,7 @@ mod tests {
         let video = &mut guest.services.video;
         let dev = &mut video.device;
         let mut context = Context {
+            graphics: None,
             transfer: Some(PAGE),
             memory: &mut guest.memory,
             channel: &mut video.channel,

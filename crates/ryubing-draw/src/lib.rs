@@ -6,8 +6,8 @@
 //! Copyright (c) Ryujinx Team and Contributors.
 //!
 //! Register arguments are byte offsets. Register values are raw 32-bit words.
-//! No register reset values are inferred. Required state must be programmed
-//! explicitly, including disabled unsupported stages and draw-mode guards.
+//! The bare decoder requires explicit state. A new guest channel initializes
+//! the non-instanced guards and disabled shader slots at device reset.
 //!
 //! StateUpdater.UpdateShaderState binds A, B, TCS, TES, GS, FS in that order.
 //! It adds each stage offset to the shader base and treats Vertex B as enabled.
@@ -18,6 +18,8 @@
 //!
 //! Draws snapshot register state. Vertex memory is supplied by the caller.
 //! The reader must fill the entire requested slice before returning true.
+
+pub mod render;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -226,6 +228,30 @@ pub struct State {
 }
 
 impl State {
+    /// In ThreedClass the zeroed device state starts with Condition.Always.
+    /// Shader code, buffers, vertex counts and attributes still have to be
+    /// provided by the guest before a real draw.
+    pub fn at_reset() -> Self {
+        let mut state = Self::default();
+        for key in [
+            FIRST,
+            FIRST_INSTANCE,
+            BASE_VERTEX,
+            RESTART_ARRAYS,
+            RESTART,
+            OVERRIDE_ENABLE,
+        ] {
+            state.regs.0.insert(key, 0);
+        }
+        for slot in 0..SHADER_COUNT {
+            state.regs.0.insert(SHADER + slot * SHADER_STRIDE, 0);
+        }
+        for slot in 0..BUFFER_COUNT {
+            state.regs.0.insert(INSTANCED + 4 * slot, 0);
+        }
+        state.regs.0.insert(RENDER_CONDITION, 1);
+        state
+    }
     /// Includes rejected draw methods so dispatch cannot skip them silently.
     pub fn handles(offset: u32) -> bool {
         if offset & 3 != 0 {
