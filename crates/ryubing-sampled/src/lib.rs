@@ -9,11 +9,14 @@
 const ADDRESS_LIMIT: u64 = 1 << 40;
 const DESCRIPTOR_SIZE: u64 = 32;
 pub use ryubing_texture::bc::Bc;
+mod blocks;
+pub use blocks::Blocks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Rgba8Unorm,
     Bgra8Unorm,
+    Native(Blocks),
     Bc { codec: Bc, blue_first: bool },
 }
 
@@ -24,21 +27,23 @@ impl Format {
             _ => None,
         }
     }
-    pub fn pixel_bytes(self) -> usize {
-        self.codec().map_or(4, Bc::channels)
-    }
-
-    /// Dimensions of the stored level in block units and bytes per unit.
-    fn storage(self, width: u32, height: u32) -> [u32; 3] {
-        if let Some(c) = self.codec() {
-            [
-                width.div_ceil(4),
-                height.div_ceil(4),
-                c.block_bytes() as u32,
-            ]
-        } else {
-            [width, height, 4]
+    fn allows_srgb(self) -> bool {
+        match self {
+            Self::Native(kind) => kind.srgb(),
+            Self::Bc { codec, .. } => codec.channels() == 4,
+            Self::Rgba8Unorm | Self::Bgra8Unorm => true,
         }
+    }
+    fn block(self) -> [u32; 3] {
+        match self {
+            Self::Native(n) => n.geometry(),
+            Self::Bc { codec, .. } => [4, 4, codec.block_bytes() as u32],
+            Self::Rgba8Unorm | Self::Bgra8Unorm => [1, 1, 4],
+        }
+    }
+    fn storage(self, width: u32, height: u32) -> [u32; 3] {
+        let [x, y, unit] = self.block();
+        [width.div_ceil(x), height.div_ceil(y), unit]
     }
     fn tiled(
         self,
@@ -46,15 +51,11 @@ impl Format {
         height: u32,
         gob_blocks_y: u32,
     ) -> Result<ryubing_texture::Layout, Error> {
-        let mut texture = ryubing_texture::Texture::new(
-            width as usize,
-            height as usize,
-            self.codec().map_or(4, Bc::block_bytes),
-        );
-        if self.codec().is_some() {
-            texture.block_width = 4;
-            texture.block_height = 4;
-        }
+        let [x, y, unit] = self.block();
+        let mut texture =
+            ryubing_texture::Texture::new(width as usize, height as usize, unit as usize);
+        texture.block_width = x as usize;
+        texture.block_height = y as usize;
         texture.gob_y = gob_blocks_y as usize;
         texture.layout().map_err(|_| Error::InvalidTextureSpan)
     }
@@ -263,6 +264,12 @@ fn decode_format(word: u32) -> Result<Format, Error> {
     // FormatTable and TextureDescriptor.UnpackFormat. Packed aliases with
     // bit 31 set and other component types remain distinct.
     let encoded = word & 0x8007_ffff;
+    let channels = [
+        (word >> 19) & 7,
+        (word >> 22) & 7,
+        (word >> 25) & 7,
+        (word >> 28) & 7,
+    ];
     let codec = match encoded {
         0x24908 => None,
         0x24924 => Some(Bc::Bc1),
@@ -272,14 +279,8 @@ fn decode_format(word: u32) -> Result<Format, Error> {
         0x124a7 => Some(Bc::Bc4Signed),
         0x24928 => Some(Bc::Bc5),
         0x124a8 => Some(Bc::Bc5Signed),
-        _ => return Err(Error::UnsupportedFormat(encoded)),
+        _ => return Blocks::parse(encoded, channels),
     };
-    let channels = [
-        (word >> 19) & 7,
-        (word >> 22) & 7,
-        (word >> 25) & 7,
-        (word >> 28) & 7,
-    ];
 
     if let Some(codec) = codec {
         let blue_first = match (codec.channels(), channels) {
@@ -314,6 +315,9 @@ impl Sampled {
         self.format.tiled(self.width, self.height, gob_blocks_y)
     }
     pub fn upload_stride(self) -> Result<usize, Error> {
+        if matches!(self.format, Format::Native(_)) {
+            return Ok(self.stored_rows().0);
+        }
         if let Some(c) = self.format.codec() {
             c.stride(self.width as usize)
                 .map_err(|_| Error::InvalidTextureSpan)
@@ -324,8 +328,13 @@ impl Sampled {
         }
     }
     pub fn upload_bytes(self) -> Result<usize, Error> {
+        let rows = if matches!(self.format, Format::Native(_)) {
+            self.stored_rows().1
+        } else {
+            self.height as usize
+        };
         self.upload_stride()?
-            .checked_mul(self.height as usize)
+            .checked_mul(rows)
             .ok_or(Error::InvalidTextureSpan)
     }
 }
@@ -403,7 +412,7 @@ pub fn decode(texture: &[u8; 32], sampler: &[u8; 32]) -> Result<Sampled, Error> 
     // TexturePool.GetForBinding uses a linear view when the sampler
     // disables sRGB. Single and dual channel formats have no sRGB view.
     let srgb = t[4] & (1 << 22) != 0 && s[0] & (1 << 13) != 0;
-    if srgb && format.pixel_bytes() != 4 {
+    if srgb && !format.allows_srgb() {
         return Err(Error::Srgb);
     }
 
@@ -541,6 +550,73 @@ mod tests {
 
     fn sample(t: [u32; 8], s: [u32; 8]) -> Result<Sampled, Error> {
         decode(&bytes(t), &bytes(s))
+    }
+
+    #[test]
+    fn native_formats_transfer_every_edge_block_at_the_encoded_pitch() {
+        let mut sampler = POINT;
+        sampler[0] |= 1 << 13;
+        for (code, x, y, n) in [
+            (0x7ff90, 4, 4, 16),
+            (0x7ff91, 4, 4, 16),
+            (0x24917, 4, 4, 16),
+            (0x24906, 4, 4, 8),
+            (0x2490a, 4, 4, 8),
+            (0x24940, 4, 4, 16),
+            (0x24950, 5, 4, 16),
+            (0x24941, 5, 5, 16),
+            (0x24951, 6, 5, 16),
+            (0x24942, 6, 6, 16),
+            (0x24955, 8, 5, 16),
+            (0x24952, 8, 6, 16),
+            (0x24944, 8, 8, 16),
+            (0x24956, 10, 5, 16),
+            (0x24957, 10, 6, 16),
+            (0x24953, 10, 8, 16),
+            (0x24945, 10, 10, 16),
+            (0x24954, 12, 10, 16),
+            (0x24946, 12, 12, 16),
+        ] {
+            for (w, h, cols, rows) in [
+                (1, 1, 1, 1),
+                (x, y, 1, 1),
+                (x * 4 + 1, y * 3 + 1, 5, 4),
+                (x * 16, y * 2, 16, 2),
+            ] {
+                let mut t = LINEAR;
+                t[0] = 0x58d00000 | code;
+                t[3] = 8;
+                t[4] = 0x00800000 | (w - 1);
+                t[5] = 0x80000000 | (h - 1);
+                let linear = sample(t, POINT).unwrap();
+                assert_eq!(linear.span_bytes as usize, 256 * rows);
+                assert_eq!(linear.stored_rows(), (n * cols, rows));
+                assert_eq!(linear.upload_stride().unwrap(), n * cols);
+                assert_eq!(linear.upload_bytes().unwrap(), n * cols * rows);
+                t[2] = 0x00600000;
+                t[3] = 0x10;
+                let tiled = sample(t, POINT).unwrap();
+                assert_eq!(tiled.stored_rows(), linear.stored_rows());
+                assert_eq!(tiled.upload_bytes(), linear.upload_bytes());
+                let lay = tiled.tiled_layout(4).unwrap();
+                let bytes = (0..rows * n * cols).map(|i| i as u8).collect::<Vec<_>>();
+                let mut packed = vec![0xa5; lay.guest_size()];
+                assert_eq!(tiled.span_bytes as usize, packed.len());
+                lay.swizzle_into(&bytes, &mut packed).unwrap();
+                assert_eq!(lay.unswizzle(&packed).unwrap(), bytes);
+                t[4] |= 1 << 22;
+                if code == 0x7ff90 || code == 0x7ff91 {
+                    assert_eq!(sample(t, sampler), Err(Error::Srgb));
+                } else {
+                    assert!(sample(t, sampler).unwrap().srgb);
+                }
+                t[0] = 0x54e00000 | code;
+                assert!(matches!(
+                    sample(t, POINT),
+                    Err(Error::UnsupportedSwizzle(_))
+                ));
+            }
+        }
     }
 
     #[test]

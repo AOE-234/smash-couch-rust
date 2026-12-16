@@ -470,6 +470,60 @@ mod tests {
     }
 
     #[test]
+    fn native_images_keep_their_blocks_and_drop_only_the_source_padding() {
+        for tiled in [false, true] {
+            let mut b = Bindings {
+                textures: [0, 256, 0],
+                samplers: [0, 512, 0],
+                ..Default::default()
+            };
+            b.slots[4][0] = Some(Buffer { base: 0, bytes: 16 });
+            let mut m = Ram([0; 2048]);
+            let bytes = |a: [u32; 8]| a.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            let (word2, word3) = if tiled {
+                (0x0060_0000, 0x10)
+            } else {
+                (0x0040_0000, 2)
+            };
+            // 7x6 ASTC 6x5. Each of the two rows needs two 16-byte blocks.
+            m.write(
+                256,
+                &bytes([0x58d24951, 1024, word2, word3, 0x00800006, 0x80000005, 0, 0]),
+            )
+            .unwrap();
+            m.write(512, &bytes([0x0a, 0x51, 0, 0, 0, 0, 0, 0]))
+                .unwrap();
+            m.0[1024..1536].fill(0xa5);
+            for (i, offset) in if tiled {
+                [0, 32, 16, 48]
+            } else {
+                [0, 16, 64, 80]
+            }
+            .into_iter()
+            .enumerate()
+            {
+                m.write(1024 + offset, &[i as u8; 16]).unwrap();
+            }
+            let before = m.0;
+            let image = b.image(0, 1792..1824, &mut m).unwrap();
+            assert_eq!(
+                image.description().format,
+                sampled::Format::Native(sampled::Blocks::Astc6x5)
+            );
+            assert_eq!(image.description().upload_stride().unwrap(), 32);
+            assert_eq!(image.pixels().len(), 64);
+            assert!(
+                image
+                    .pixels()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| usize::from(*p) == i / 16)
+            );
+            assert_eq!(before, m.0);
+        }
+    }
+
+    #[test]
     fn source_and_pixels_share_the_retention_budget() {
         let mut c = ImageCache::default();
         assert_eq!(c.snapshot(&[8], MAX_RETAINED - 1).unwrap(), &[8]);
