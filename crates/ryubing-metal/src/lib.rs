@@ -1,6 +1,7 @@
 //! Direct port of the GAL format table, Window.Present crop calculations,
 //! DrawableSizeRequest, framebuffer staging and the Metal presentation path.
 mod format;
+pub mod pacing;
 pub use format::Format;
 #[cfg(target_os = "macos")]
 mod native;
