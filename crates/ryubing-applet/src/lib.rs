@@ -436,9 +436,9 @@ impl<H: Host> Applet<H> {
                 _ => 0,
             },
             Some(Object::Controller(..)) => match cmd {
-                10 | 11 | 12 | 14 | 16 | 50 | 68 | 100 | 130 => 1,
+                11 | 12 | 14 | 16 | 50 | 68 | 100 | 130 => 1,
                 13 => 3,
-                19 | 62 | 80 | 120 => 4,
+                10 | 19 | 62 | 80 | 120 => 4,
                 _ => 0,
             },
             Some(Object::Functions(_)) => match cmd {
@@ -960,6 +960,22 @@ mod tests {
             NOT_IMPLEMENTED
         );
         assert_eq!(a.dispatch_guest(f, 65, &[], Input::None).data, [0]);
+    }
+    #[test]
+    fn permission_wire_argument_uses_all_four_bytes() {
+        let (mut a, s) = setup(1);
+        assert_eq!(a.inline_size(s, 10), 4);
+        assert_eq!(a.inline_size(s, 11), 1);
+        assert_eq!(
+            a.dispatch_guest(s, 10, &1u32.to_le_bytes(), Input::None)
+                .code,
+            0
+        );
+        assert_ne!(
+            a.dispatch_guest(s, 10, &257u32.to_le_bytes(), Input::None)
+                .code,
+            0
+        );
     }
     #[test]
     fn controller_order() {

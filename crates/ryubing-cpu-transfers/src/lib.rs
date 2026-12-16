@@ -270,9 +270,9 @@ fn execute_atomic<M: Memory>(
     let value = if !pair {
         u128::from(first)
     } else if element == 4 {
-        // Preserve the source's explicit OR expression, including
-        // any upper bits present in the first 64-bit operand.
-        u128::from(first | (second << 32))
+        // STXP Wt, Wt2 takes two 32-bit sources. Neither upper X half
+        // contributes, even when the status register aliases the base.
+        u128::from(first as u32) | (u128::from(second as u32) << 32)
     } else {
         u128::from(first) | (u128::from(second) << 64)
     };
@@ -866,9 +866,22 @@ mod tests {
         c.run(0x8821_0820); // STXP W1, W0, W2, [X1]
 
         assert_eq!(c.x[1], 0);
-        assert_eq!(&c.ram.bytes[8..16], &[11, 0, 0, 0, 48, 0, 0, 0]);
+        assert_eq!(&c.ram.bytes[8..16], &[11, 0, 0, 0, 32, 0, 0, 0]);
     }
 
+    #[test]
+    fn exclusive_word_pair_uses_only_the_two_low_halves() {
+        let mut c = Cpu::new();
+        c.x[1] = 8;
+        c.run(0x887f_0820);
+        c.x[0] = 0xffff_ffff_0102_0304;
+        c.x[2] = 0xeeee_eeee_5566_7788;
+        c.x[3] = 7;
+        c.run(0x8823_0820); // STXP W3, W0, W2, [X1]
+        assert_eq!(c.x[1], 8);
+        assert_eq!(c.x[3], 0);
+        assert_eq!(&c.ram.bytes[8..16], &0x5566_7788_0102_0304u64.to_le_bytes());
+    }
     #[test]
     fn ordered_halfword_and_alignment() {
         let mut c = Cpu::new();

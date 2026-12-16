@@ -223,15 +223,19 @@ impl Process {
         this.threads[0].life = Life::Ready;
         Ok(this)
     }
+    fn reusable_threads(&self) -> impl Iterator<Item = usize> + '_ {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.life == Life::Dead && !self.references_thread(i)).then_some(i))
+    }
+    fn available_threads(&self) -> usize {
+        MAX_THREADS - self.threads.len() + self.reusable_threads().count()
+    }
     fn create_thread(&mut self, pc: u64, arg: u64, sp: u64, priority: u8, core: u8) -> Result<u32> {
         // A thread slot is reusable only after its handle and every active
         // wait on it have gone away. Handles carry independent generations.
-        let id = self
-            .threads
-            .iter()
-            .enumerate()
-            .position(|(i, t)| t.life == Life::Dead && !self.references_thread(i))
-            .unwrap_or(self.threads.len());
+        let id = self.reusable_threads().next().unwrap_or(self.threads.len());
         let serial = self.last_thread_id.checked_add(1).ok_or(Error::Resource)?;
         if id >= MAX_THREADS {
             return Err(Error::Resource);

@@ -40,13 +40,18 @@ fn priorities_take_effect_and_equals_rotate() {
 fn dead_slots_do_not_retarget_live_handles_or_pending_waits() {
     let (mut p, h) = two_threads();
     p.retire_thread(1).unwrap();
+    assert_eq!(p.available_threads(), MAX_THREADS - 2);
     let fresh = |p: &mut Process| p.create_thread(CODE, 0, STACK_TOP - 0x100, 24, 0).unwrap();
     let h2 = fresh(&mut p);
     assert!(matches!(p.objects.get(h2), Some(Object::Thread(2))));
     p.threads[0].waits.push(p.objects.close(h).unwrap());
     let h3 = fresh(&mut p);
     assert!(matches!(p.objects.get(h3), Some(Object::Thread(3))));
+    assert_eq!(p.available_threads(), MAX_THREADS - 4);
     p.threads[0].waits.clear();
+    p.threads[0].cpu.x[1] = 24;
+    p.supervise(0, 0x29).unwrap();
+    assert_eq!(p.threads[0].cpu.x[1], (MAX_THREADS - 3) as u64);
     for _ in 0..MAX_THREADS + 2 {
         let handle = fresh(&mut p);
         assert!(matches!(p.objects.get(handle), Some(Object::Thread(1))));

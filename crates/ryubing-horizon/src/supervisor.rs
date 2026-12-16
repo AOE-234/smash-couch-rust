@@ -1,8 +1,7 @@
 //! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
 //! Only a bounded subset is implemented. Unsupported calls stop the process.
 use crate::{
-    COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, MAX_THREADS, Object, Process, Result, STACK_TOP,
-    Thread,
+    COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, Object, Process, Result, STACK_TOP, Thread,
     handles::{CURRENT_PROCESS, CURRENT_THREAD},
     memory::{LIMIT, Permissions, State},
     service::Service,
@@ -485,7 +484,7 @@ impl Process {
                     15 => Some(self.stack_size),
                     18 => Some(self.title_id),
                     23 => Some(1),
-                    24 => Some((MAX_THREADS - self.threads.len()) as u64),
+                    24 => Some(self.available_threads() as u64),
                     _ => None,
                 };
                 match info {
