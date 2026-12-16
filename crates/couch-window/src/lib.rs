@@ -35,6 +35,16 @@ define_class!(
     struct Target;
 
     unsafe impl NSObjectProtocol for Target {}
+    // Closing is an explicit event. Hiding, switching desktops or minimizing
+    // the app may change visibility without asking the session to finish.
+    unsafe impl NSWindowDelegate for Target {
+        #[unsafe(method(windowShouldClose:))]
+        #[allow(non_snake_case)]
+        fn windowShouldClose(&self,_sender:&NSWindow)->bool{
+            self.ivars().borrow_mut().push_back(QUIT);
+            false
+        }
+    }
     impl Target {
         #[unsafe(method(couchPressed:))]
         fn pressed(&self, sender:&NSButton) {
@@ -141,6 +151,7 @@ impl Desktop {
             window.setAppearance(Some(&style));
         }
         window.setTitle(&text(title));
+        window.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*target)));
         window.center();
         app.finishLaunching();
         Self {
@@ -159,11 +170,11 @@ impl Desktop {
         self.window.makeKeyAndOrderFront(None);
         self.app.activate();
     }
+    pub fn title(&self, title: &str) {
+        self.window.setTitle(&text(title));
+    }
     pub fn is_front(&self) -> bool {
         self.app.isActive() && self.window.isKeyWindow()
-    }
-    pub fn is_open(&self) -> bool {
-        self.window.isVisible() || self.window.isMiniaturized()
     }
     pub fn front_pid(&self) -> Option<u32> {
         let running = NSWorkspace::sharedWorkspace().frontmostApplication()?;
@@ -222,9 +233,6 @@ impl Desktop {
                 }
             }
             self.app.sendEvent(&e);
-            if !self.is_open() {
-                break;
-            }
         }
         self.app.updateWindows();
     }
@@ -292,6 +300,15 @@ impl Desktop {
         alert.addButtonWithTitle(&text("OK"));
         alert.runModal();
     }
+    pub fn confirm_open(&self) -> bool {
+        let alert = NSAlert::new(self.main);
+        alert.setMessageText(&text("Open this program in the player?"));
+        alert.setInformativeText(&text("The file check is complete. The Rust player is unfinished. It may stop before you see a picture. Your original app and saves stay separate."));
+        alert.addButtonWithTitle(&text("Stay here"));
+        alert.addButtonWithTitle(&text("Open player"));
+        alert.runModal() == NSAlertSecondButtonReturn
+    }
+
     pub fn confirm_stop(&self) -> bool {
         let alert = NSAlert::new(self.main);
         alert.setMessageText(&text("Close the unresponsive player?"));
@@ -348,6 +365,7 @@ impl Drop for Desktop {
     fn drop(&mut self) {
         self.app.setMainMenu(None);
         self.window.setContentView(None);
+        self.window.setDelegate(None);
         self.window.orderOut(None);
     }
 }

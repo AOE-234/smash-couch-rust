@@ -10,3 +10,4 @@ description="Native 48 kHz stereo output for the Rust player"
 objc2-audio-toolbox = {version="0.3.2",default-features=false,features=["std","AudioQueue","objc2-core-audio-types","objc2-core-foundation"]}
 objc2-core-audio-types = {version="0.3.2",default-features=false,features=["std","CoreAudioBaseTypes"]}
 ryubing-audio-out = {path="../ryubing-audio-out"}
+crossbeam-queue = "0.3"

@@ -62,8 +62,12 @@ impl Screen {
             crop.top = input.crop.top as u32;
             crop.bottom = input.crop.bottom as u32;
         }
-        self.renderer.present(&image, crop)?;
-        Ok(())
+        // A drawable can be unavailable while macOS changes displays or
+        // moves the window. Drop this frame and keep the guest alive.
+        match self.renderer.present(&image, crop) {
+            Ok(()) | Err(ryubing_metal::Error::Drawable) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
     pub(super) fn finish(&mut self) -> Result<()> {
         self.renderer.finish()?;

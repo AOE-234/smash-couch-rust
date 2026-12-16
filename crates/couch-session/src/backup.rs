@@ -243,7 +243,11 @@ fn snapshot_at(
     let mut has_save_bytes = false;
     let result = (|| {
         for (parts, folder) in sources {
-            copy_tree(&folder, &enter(&tree, parts, true)?, 0, &mut has_save_bytes)?;
+            let mut copied = false;
+            copy_tree(&folder, &enter(&tree, parts, true)?, 0, &mut copied)?;
+            // System files and save metadata accompany a real save. They
+            // must never evict a copy of actual user progress on their own.
+            has_save_bytes |= copied && *parts == SOURCES[0];
         }
         if !has_save_bytes {
             return Ok(());
@@ -298,6 +302,9 @@ mod tests {
             .unwrap()
             .unwrap();
         save.unlink("progress", false).unwrap();
+        system.create_file("accounts.bin", b"metadata").unwrap();
+        let meta = enter(&data, SOURCES[1], true).unwrap();
+        meta.create_file("title", b"metadata").unwrap();
         assert!(
             snapshot_at(&path, &root, &data, "auto-20261127T034113Z", 1)
                 .unwrap()

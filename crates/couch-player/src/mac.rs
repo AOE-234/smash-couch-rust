@@ -43,6 +43,7 @@ pub fn run(launch: Launch) -> Result<()> {
         let refresh = couch_window::Refresh::new(&window);
         let mut screen: Option<screen::Screen> = None;
         let mut foreground = true;
+        let mut last_close_status = None;
         let mut sound: Option<ryubing_audio_mac::Output> = None;
         while autoreleasepool(|_| -> Result<bool> {
             if refresh.take() {
@@ -55,16 +56,6 @@ pub fn run(launch: Launch) -> Result<()> {
             let Some(delay) = player.advance()? else {
                 return Ok(false);
             };
-            if !window.window.isMiniaturized()
-                && let Some(picture) = player.process.picture()?
-            {
-                if screen.is_none() {
-                    screen = Some(screen::Screen::open(&window)?);
-                }
-                if let Some(output) = screen.as_mut() {
-                    output.present(&picture)?;
-                }
-            }
             if player.process.sound_active() {
                 if sound.is_none() {
                     sound = Some(ryubing_audio_mac::Output::open()?);
@@ -78,13 +69,44 @@ pub fn run(launch: Launch) -> Result<()> {
             } else {
                 sound = None;
             }
+            if window.window.isVisible()
+                && !window.window.isMiniaturized()
+                && let Some(picture) = player.process.picture()?
+            {
+                if screen.is_none() {
+                    screen = Some(screen::Screen::open(&window)?);
+                }
+                if let Some(output) = screen.as_mut() {
+                    output.present(&picture)?;
+                }
+            }
+            if let Some(started) = player.exit_requested {
+                let slow = started.elapsed() >= std::time::Duration::from_secs(3);
+                if last_close_status != Some(slow) {
+                    window.title(if slow {
+                        "Still closing · Press Escape for more options"
+                    } else {
+                        "Waiting for the program to close…"
+                    });
+                    last_close_status = Some(slow);
+                }
+            }
             window.events(delay);
             while let Some(tag) = window.click() {
                 if matches!(tag, QUIT | ESCAPE) {
-                    return Ok(false);
+                    if player
+                        .exit_requested
+                        .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3))
+                    {
+                        if window.confirm_stop() {
+                            return Err("The player was closed before the program finished.".into());
+                        }
+                    } else {
+                        player.request_exit()?;
+                    }
                 }
             }
-            Ok(window.is_open())
+            Ok(true)
         })? {}
         if let Some(output) = screen.as_mut() {
             output.finish()?;

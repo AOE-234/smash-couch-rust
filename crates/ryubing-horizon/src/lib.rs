@@ -234,13 +234,26 @@ impl Process {
     pub fn cpu(&self, index: usize) -> Option<&Cpu> {
         self.threads.get(index).map(|t| &t.cpu)
     }
+    pub fn wants_controllers(&self) -> bool {
+        self.services.active && !self.services.mappings.is_empty()
+    }
     pub fn set_input(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != HID_SIZE {
             return Err(Fault::Range.into());
         }
-        self.services.hid.copy_from_slice(bytes);
-        for &addr in &self.services.mappings {
-            self.memory.update_shared(addr, bytes)?;
+        for (index, (fresh, old)) in bytes
+            .chunks_exact(PAGE as usize)
+            .zip(self.services.hid.chunks_exact_mut(PAGE as usize))
+            .enumerate()
+        {
+            if fresh == old {
+                continue;
+            }
+            let offset = index * PAGE as usize;
+            for &addr in &self.services.mappings {
+                self.memory.update_shared_page(addr, offset, fresh)?;
+            }
+            old.copy_from_slice(fresh);
         }
         Ok(())
     }

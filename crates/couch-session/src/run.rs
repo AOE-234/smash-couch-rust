@@ -418,7 +418,7 @@ impl Active {
                     let sent = kill_process(Pid::from_child(&self.child), Signal::INT);
                     let status = if sent.is_ok() {
                         SessionStatus::Stopping(
-                            "Saving and returning to the controller screen.".into(),
+                            "Waiting for the program to close before returning to your controllers.".into(),
                         )
                     } else {
                         SessionStatus::NeedsAttention(

@@ -48,6 +48,8 @@ enum Completed {
 pub struct App {
     pub page: Page,
     pub prefs: Preferences,
+    pending_prefs: bool,
+    writing_prefs: Option<JoinHandle<bool>>,
     pub saved: SetupStatus,
     scan_saved: Option<JoinHandle<Result<SetupStatus, String>>>,
     pub profile_error: Option<String>,
@@ -127,6 +129,8 @@ impl App {
         Self {
             page: Page::Home,
             prefs,
+            pending_prefs: false,
+            writing_prefs: None,
             saved: SetupStatus::default(),
             scan_saved,
             selected: Selections::default(),
@@ -183,15 +187,37 @@ impl App {
         }
     }
     fn save(&mut self) {
-        if self.can_save
-            && self
-                .profile
-                .as_ref()
-                .is_some_and(|p| p.save_preferences(&self.prefs).is_ok())
-        {
-            self.redraw = true;
+        self.redraw = true;
+        if self.can_save && self.profile.is_some() {
+            self.pending_prefs = true;
         } else {
             self.tell("This change lasts until you close the window. Your saved names are safe.");
+        }
+    }
+    /// At most one pending write, coalescing fast edits. A slow external
+    /// drive being checked by Setup should not block the AppKit event loop.
+    fn save_if_needed(&mut self) {
+        if self
+            .writing_prefs
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && let Some(task) = self.writing_prefs.take()
+            && !task.join().unwrap_or(false)
+        {
+            self.tell("Your Mac could not save those names and sound choices.");
+        }
+        if self.pending_prefs && self.writing_prefs.is_none() && self.scan_saved.is_none() {
+            self.pending_prefs = false;
+            if let Some(p) = self.profile.clone() {
+                let next = self.prefs.clone();
+                self.writing_prefs = std::thread::Builder::new()
+                    .name("save-names".into())
+                    .spawn(move || p.save_preferences(&next).is_ok())
+                    .ok();
+                if self.writing_prefs.is_none() {
+                    self.tell("Your changes will last until you close this window.");
+                }
+            }
         }
     }
     fn background(&mut self, label: &'static str, job: impl FnOnce() -> Work + Send + 'static) {
@@ -268,7 +294,7 @@ impl App {
                 self.tell("Setup saved on this Mac. The Rust player is still in development.");
             }
             Ok(Completed::Inspected(options)) => {
-                if !self.closing && self.lobby.can_launch() {
+                if !self.closing && self.lobby.can_launch() && d.confirm_open() {
                     self.background("Opening the player…", move || {
                         Session::spawn(options)
                             .map(Completed::Started)
@@ -309,12 +335,7 @@ impl App {
             self.stop();
         }
         if self.session.is_some() || self.working.is_some() {
-            if !d.is_open() && self.closing && self.session.is_some() {
-                d.show();
-            }
-            if !d.is_open() {
-                d.show();
-            }
+            d.show();
             self.tell("Finishing safely. This window will close when that’s done.");
         }
     }
@@ -485,9 +506,7 @@ impl App {
             Duration::from_millis(100)
         };
         d.events(wait);
-        if !d.is_open() {
-            self.close(d)
-        }
+
         while let Some(tag) = d.click() {
             self.click(d, tag)
         }
@@ -511,7 +530,13 @@ impl App {
             self.redraw = true;
         }
         self.collect(d);
-        if self.closing && self.work.is_none() && self.session.is_none() {
+        self.save_if_needed();
+        if self.closing
+            && self.work.is_none()
+            && self.session.is_none()
+            && !self.pending_prefs
+            && self.writing_prefs.is_none()
+        {
             return false;
         }
         let now = self.now.elapsed();

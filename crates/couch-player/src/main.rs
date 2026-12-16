@@ -25,6 +25,8 @@ struct Player {
     start: Instant,
     next_input: Duration,
     due: Duration,
+    exit_requested: Option<Instant>,
+    sampling: bool,
 }
 
 fn counter(elapsed: Duration) -> u64 {
@@ -55,7 +57,17 @@ impl Player {
             start: Instant::now(),
             next_input: Duration::ZERO,
             due: Duration::ZERO,
+            exit_requested: None,
+            sampling: false,
         })
+    }
+    fn request_exit(&mut self) -> Result<()> {
+        if self.exit_requested.is_none() {
+            self.process.request_exit()?;
+            self.exit_requested = Some(Instant::now());
+            self.due = Duration::ZERO;
+        }
+        Ok(())
     }
     /// One bounded guest slice. The window and return signal are serviced
     /// between slices even if the guest spins or sleeps indefinitely.
@@ -66,18 +78,32 @@ impl Player {
             .as_ref()
             .is_some_and(PlayerBridge::return_requested)
         {
-            return Ok(None);
+            self.request_exit()?;
         }
-        if now >= self.next_input {
-            let values = if let Some(bridge) = &self.bridge {
-                bridge.health()?;
-                bridge.inputs()
-            } else {
-                [PlayerInput::default(); 8]
-            };
-            let pads = values.map(controls::pad);
-            self.process.update_controllers(&mut self.hid, &pads)?;
-            self.next_input = now + POLL;
+        let active = self.process.wants_controllers();
+        if now >= self.next_input || active != self.sampling {
+            if let Some(bridge) = &self.bridge {
+                bridge.health()?
+            }
+            if active || self.sampling {
+                let values = if active && self.exit_requested.is_none() {
+                    self.bridge
+                        .as_ref()
+                        .map(PlayerBridge::inputs)
+                        .unwrap_or_default()
+                } else {
+                    [PlayerInput::default(); 8]
+                };
+                let pads = values.map(controls::pad);
+                self.process.update_controllers(&mut self.hid, &pads)?;
+            }
+            self.sampling = active;
+            self.next_input = now
+                + if active {
+                    POLL
+                } else {
+                    Duration::from_millis(25)
+                };
         }
         if now >= self.due {
             match self.process.run(SLICE, counter(now))? {

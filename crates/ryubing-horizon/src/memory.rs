@@ -337,6 +337,26 @@ impl AddressSpace {
         }
         self.put(addr, data, true)
     }
+    pub(crate) fn update_shared_page(
+        &mut self,
+        base: u64,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        let block = self.query(base);
+        if block.state != State::Shared
+            || block.start != base
+            || data.len() > PAGE as usize
+            || !offset.is_multiple_of(PAGE as usize)
+            || offset
+                .checked_add(data.len())
+                .is_none_or(|n| n as u64 > block.size)
+        {
+            return Err(Fault::Range);
+        }
+        self.put(base + offset as u64, data, true)
+    }
+
     fn put(&mut self, addr: u64, src: &[u8], kernel: bool) -> Result<()> {
         self.check(
             addr,

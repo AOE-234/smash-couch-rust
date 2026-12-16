@@ -1,7 +1,8 @@
-//! Output only. AudioToolbox owns three fixed-size buffers. All emulation
-//! and buffer filling stays on the player thread. Apple's completion callback
-//! only marks a slot reusable, without allocating, waiting or touching a guest.
+//! Mac audio output. The emulator sends 5 ms blocks to a bounded queue.
+//! The AudioToolbox callback only consumes ready PCM, independently of
+//! Metal presentation. No allocation, guest memory or locks in the callback.
 #![cfg(target_os = "macos")]
+use crossbeam_queue::ArrayQueue;
 use objc2_audio_toolbox::{
     AudioQueueAllocateBuffer, AudioQueueBufferRef, AudioQueueDispose, AudioQueueEnqueueBuffer,
     AudioQueueNewOutput, AudioQueueRef, AudioQueueStart,
@@ -15,21 +16,42 @@ use std::{
     ffi::c_void,
     io,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+    },
 };
 
 const SLOTS: usize = 3;
+const CAPACITY: usize = 5;
 pub const SAMPLES: usize = TARGET_SAMPLE_COUNT * 2;
-const SIZE: u32 = (SAMPLES * size_of::<i16>()) as u32;
-type Flags = [AtomicBool; SLOTS];
+type Samples = [i16; SAMPLES];
+const SIZE: u32 = size_of::<Samples>() as u32;
+
+struct RenderQueue {
+    pcm: ArrayQueue<Samples>,
+    stopped: AtomicBool,
+    failure: AtomicI32,
+}
+impl RenderQueue {
+    fn new() -> Self {
+        Self {
+            pcm: ArrayQueue::new(CAPACITY),
+            stopped: AtomicBool::new(false),
+            failure: AtomicI32::new(0),
+        }
+    }
+    fn take(&self) -> Samples {
+        self.pcm.pop().unwrap_or([0; SAMPLES])
+    }
+}
 
 pub struct Output {
     queue: AudioQueueRef,
     buffers: [AudioQueueBufferRef; SLOTS],
-    ready: Option<Box<Flags>>,
+    state: Arc<RenderQueue>,
     running: bool,
 }
-
 fn status(n: i32) -> io::Result<()> {
     if n == 0 {
         Ok(())
@@ -40,20 +62,39 @@ fn status(n: i32) -> io::Result<()> {
     }
 }
 
+/// The queue owns each buffer until it is delivered to this callback.
+/// Newly allocated buffers are filled the same way before AudioQueueStart.
+unsafe fn send(queue: AudioQueueRef, buffer: AudioQueueBufferRef, samples: &Samples) -> i32 {
+    // SAFETY: These buffers are allocated exactly once, have a verified
+    // capacity, and are exclusively accessible until the enqueue call.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            samples.as_ptr().cast::<u8>(),
+            (*buffer).mAudioData.as_ptr().cast(),
+            SIZE as usize,
+        );
+        (*buffer).mAudioDataByteSize = SIZE;
+        AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null())
+    }
+}
 unsafe extern "C-unwind" fn completed(
-    _: *mut c_void,
-    _: AudioQueueRef,
+    data: *mut c_void,
+    queue: AudioQueueRef,
     buffer: AudioQueueBufferRef,
 ) {
-    if buffer.is_null() {
+    if data.is_null() || queue.is_null() || buffer.is_null() {
         return;
     }
-    // SAFETY: The queue only enqueues buffers with a pointer to their stable
-    // boxed flag. Drop synchronously closes the queue before releasing them.
-    // The pointer is read before publishing the slot, with no later buffer use.
-    let flag = unsafe { (*buffer).mUserData.cast::<AtomicBool>() };
-    if let Some(flag) = unsafe { flag.as_ref() } {
-        flag.store(true, Ordering::Release)
+    // SAFETY: Arc storage remains stable until synchronous disposal completes.
+    // Drop keeps the storage alive even in the event of a disposal error.
+    let state = unsafe { &*data.cast::<RenderQueue>() };
+    if state.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: Only fully initialized buffers from this output are submitted.
+    let n = unsafe { send(queue, buffer, &state.take()) };
+    if n != 0 {
+        state.failure.store(n, Ordering::Release)
     }
 }
 
@@ -71,13 +112,14 @@ impl Output {
             mReserved: 0,
         };
         let mut queue = ptr::null_mut();
-        // SAFETY: The format and queue storage are live for the call. No
-        // user-data reference is retained by the system outside the buffers.
+        let state = Arc::new(RenderQueue::new());
+        // SAFETY: The format and output slot are valid for this call. The
+        // callback never owns the context pointer or constructs an Arc from it.
         status(unsafe {
             AudioQueueNewOutput(
                 NonNull::from(&mut format),
                 Some(completed),
-                ptr::null_mut(),
+                Arc::as_ptr(&state).cast_mut().cast(),
                 None,
                 None,
                 0,
@@ -90,16 +132,12 @@ impl Output {
         let mut output = Self {
             queue,
             buffers: [ptr::null_mut(); SLOTS],
-            ready: Some(Box::new(std::array::from_fn(|_| AtomicBool::new(true)))),
+            state,
             running: false,
         };
-        let flags = output
-            .ready
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Audio setup was interrupted."))?;
-        for (slot, flag) in output.buffers.iter_mut().zip(flags.iter()) {
+        for slot in output.buffers.iter_mut() {
             // SAFETY: Each successful allocation belongs to queue. No buffer
-            // has been submitted, so this thread has exclusive write access.
+            // has been submitted and the queue is not running yet.
             unsafe {
                 status(AudioQueueAllocateBuffer(
                     queue,
@@ -107,67 +145,71 @@ impl Output {
                     NonNull::from(&mut *slot),
                 ))?;
                 let b = (*slot)
-                    .as_mut()
+                    .as_ref()
                     .ok_or_else(|| io::Error::other("No audio buffer is available."))?;
                 if b.mAudioDataBytesCapacity < SIZE {
                     return Err(io::Error::other("The Mac audio buffer is too small."));
                 }
-                b.mUserData = ptr::from_ref(flag).cast_mut().cast();
             }
         }
         Ok(output)
     }
-    /// A bounded batch avoids a feedback loop if callbacks are very fast.
+    /// Never consume more guest samples than we can enqueue. Only the audio
+    /// callback removes blocks. The caller is the sole producer.
     pub fn fill<E: From<io::Error>>(
         &mut self,
         mut source: impl FnMut(&mut [i16]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let Some(flags) = self.ready.as_ref() else {
-            return Ok(());
-        };
-        for (flag, &buffer) in flags.iter().zip(&self.buffers) {
-            if !flag.swap(false, Ordering::AcqRel) {
-                continue;
-            }
-            let mut samples = [0i16; SAMPLES];
-            if let Err(e) = source(&mut samples) {
-                flag.store(true, Ordering::Release);
-                return Err(e);
-            }
-            // SAFETY: The slot is ours until enqueue succeeds. The checked
-            // capacity covers the exact byte count. No buffer reference is
-            // retained across handoff to AudioToolbox.
-            let result = unsafe {
-                ptr::copy_nonoverlapping(
-                    samples.as_ptr().cast::<u8>(),
-                    (*buffer).mAudioData.as_ptr().cast(),
-                    SIZE as usize,
-                );
-                (*buffer).mAudioDataByteSize = SIZE;
-                AudioQueueEnqueueBuffer(self.queue, buffer, 0, ptr::null())
-            };
-            if result != 0 {
-                flag.store(true, Ordering::Release);
-                return Err(status(result).unwrap_err().into());
-            }
-        }
+        status(self.state.failure.load(Ordering::Acquire))?;
         if !self.running {
-            // SAFETY: Only initialized, submitted buffers belong to the queue.
+            for &buffer in &self.buffers {
+                let mut pcm = [0i16; SAMPLES];
+                source(&mut pcm)?;
+                // SAFETY: These slots are ours until their first enqueue.
+                status(unsafe { send(self.queue, buffer, &pcm) })?;
+            }
+            // SAFETY: A fully primed live queue. No start time is specified.
             status(unsafe { AudioQueueStart(self.queue, ptr::null()) })?;
             self.running = true;
+        }
+        for _ in 0..CAPACITY {
+            if self.state.pcm.is_full() {
+                break;
+            }
+            let mut pcm = [0i16; SAMPLES];
+            source(&mut pcm)?;
+            self.state
+                .pcm
+                .push(pcm)
+                .map_err(|_| io::Error::other("Audio buffer ownership changed."))?;
         }
         Ok(())
     }
 }
 impl Drop for Output {
     fn drop(&mut self) {
-        // SAFETY: Dispose is synchronous and called outside the callback.
-        // On system failure retain the tiny flag allocation for any callbacks
-        // still in flight. Never free a slot while a callback could use it.
-        if unsafe { AudioQueueDispose(self.queue, true) } != 0
-            && let Some(flags) = self.ready.take()
-        {
-            let _ = Box::leak(flags);
+        self.state.stopped.store(true, Ordering::Release);
+        // SAFETY: Disposal outside the callback is synchronous. A failed
+        // disposal must never leave a dangling callback context.
+        if unsafe { AudioQueueDispose(self.queue, true) } != 0 {
+            std::mem::forget(Arc::clone(&self.state));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_has_a_finite_capacity_and_uses_silence_on_underrun() {
+        let state = RenderQueue::new();
+        for n in 0..CAPACITY {
+            state.pcm.push([n as i16 + 5; SAMPLES]).unwrap()
+        }
+        assert!(state.pcm.push([0; SAMPLES]).is_err());
+        for n in 0..CAPACITY {
+            assert_eq!(state.take(), [n as i16 + 5; SAMPLES]);
+        }
+        assert_eq!(state.take(), [0; SAMPLES]);
     }
 }
