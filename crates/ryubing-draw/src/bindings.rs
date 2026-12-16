@@ -6,19 +6,60 @@
 use ryubing_dma::{Access, Error, GuestMemory, Result};
 
 pub use ryubing_sampled as sampled;
+use std::sync::{Arc, Weak};
 
 /// Immutable pixels with four-byte row alignment. No device sees a guest pointer or
-/// uninitialized row padding. This is rebuilt on each draw from live memory.
+/// uninitialized row padding. Reuse requires a new read of the entire source.
+#[derive(Clone)]
 pub struct Image {
     pub(crate) description: sampled::Sampled,
-    pub(crate) pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
 }
 impl Image {
+    /// Queue completion alone is insufficient to identify which bytes are
+    /// already on the device. A weak key never keeps a pixel buffer alive.
+    pub fn upload_key(&self) -> UploadKey {
+        UploadKey(Arc::downgrade(&self.pixels))
+    }
     pub fn description(&self) -> sampled::Sampled {
         self.description
     }
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+}
+
+#[derive(Default)]
+pub struct UploadKey(Weak<Vec<u8>>);
+impl UploadKey {
+    pub fn matches(&self, image: &Image) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&image.pixels))
+    }
+}
+
+// Bound retention separately from the per-draw limits. Following
+// Texture.SynchronizeFull, never rely just on an address or a digest.
+const MAX_RETAINED: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    last: Option<(Vec<u8>, Image)>,
+}
+impl ImageCache {
+    fn hit(&self, desc: sampled::Sampled, raw: &[u8]) -> Option<Image> {
+        self.last
+            .as_ref()
+            .filter(|(before, image)| image.description == desc && before == raw)
+            .map(|(_, image)| image.clone())
+    }
+    fn snapshot(&mut self, raw: &[u8], decoded: usize) -> Option<Vec<u8>> {
+        self.last = None;
+        if raw.len().checked_add(decoded)? > MAX_RETAINED {
+            return None;
+        }
+        let mut saved = Vec::new();
+        saved.try_reserve_exact(raw.len()).ok()?;
+        saved.extend_from_slice(raw);
+        Some(saved)
     }
 }
 
@@ -181,6 +222,16 @@ impl Bindings {
         target: std::ops::Range<u64>,
         memory: &mut dyn GuestMemory,
     ) -> Result<Image> {
+        self.image_cached(word, target, memory, None)
+    }
+
+    pub(crate) fn image_cached(
+        &self,
+        word: u16,
+        target: std::ops::Range<u64>,
+        memory: &mut dyn GuestMemory,
+        mut cache: Option<&mut ImageCache>,
+    ) -> Result<Image> {
         use sampled::{Layout, Pool, SamplerIndex};
         let handle = self.constant(Stage::Fragment, self.texture_slot, u32::from(word), memory)?;
         let mode = SamplerIndex::try_from(self.mode).map_err(|_| Error::Flags(self.mode))?;
@@ -237,6 +288,11 @@ impl Bindings {
         raw.try_reserve_exact(size).map_err(|_| Error::Limit)?;
         raw.resize(size, 0);
         memory.read(desc.base, &mut raw)?;
+        // The target and current mappings must pass all checks even on a hit.
+        if let Some(previous) = cache.as_ref().and_then(|c| c.hit(desc, &raw)) {
+            return Ok(previous);
+        }
+        let saved = cache.as_mut().and_then(|c| c.snapshot(&raw, decoded));
         let (row, rows) = desc.stored_rows();
         let packed = row.checked_mul(rows).ok_or(Error::Size)?;
         let ordered = match desc.layout {
@@ -280,10 +336,19 @@ impl Bindings {
         if pixels.len() != decoded {
             return Err(Error::Size);
         }
-        Ok(Image {
+        let image = Image {
             description: desc,
-            pixels,
-        })
+            pixels: Arc::new(pixels),
+        };
+        // Publish only fully decoded data. No cached object can be mutated by
+        // the caller, and the Metal upload key is set after replaceRegion.
+        // A pitch-padded Vec can still own its old capacity after truncate.
+        if let (Some(cache), Some(raw)) = (cache, saved)
+            && raw.capacity().saturating_add(image.pixels.capacity()) <= MAX_RETAINED
+        {
+            cache.last = Some((raw, image.clone()));
+        }
+        Ok(image)
     }
 
     pub fn constant(
@@ -361,14 +426,40 @@ mod tests {
             m.write(1024, &[0, 0xf8, 0, 0, 0, 0, 0, 0]).unwrap();
             let second = if tiled { 1040 } else { 1056 };
             m.write(second, &[0x1f, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-            let image = b.image(0, 1792..1824, &mut m).unwrap();
+            let mut cache = ImageCache::default();
+            let image = b
+                .image_cached(0, 1792..1824, &mut m, Some(&mut cache))
+                .unwrap();
+            let uploaded = image.upload_key();
+            let again = b
+                .image_cached(0, 1792..1824, &mut m, Some(&mut cache))
+                .unwrap();
+            assert!(uploaded.matches(&again));
+            assert!(!UploadKey::default().matches(&again));
+            assert!(matches!(
+                b.image_cached(0, 1024..1100, &mut m, Some(&mut cache)),
+                Err(Error::Overlap)
+            ));
+            // An independent renderer has never uploaded this image.
+            assert!(!uploaded.matches(&b.image(0, 1792..1824, &mut m).unwrap()));
+            // Identical source bytes with a different sampler need a new view.
+            m.write(512, &0x0au32.to_le_bytes()).unwrap();
+            let linear = b
+                .image_cached(0, 1792..1824, &mut m, Some(&mut cache))
+                .unwrap();
+            assert!(!uploaded.matches(&linear));
+            assert!(!linear.description().srgb);
+            assert_eq!(linear.pixels(), image.pixels());
             assert!(image.description().srgb);
             assert_eq!(image.description().stored_rows(), (8, 2));
             assert_eq!(image.pixels().len(), 60);
             assert_eq!(&image.pixels()[..48], &[255, 0, 0, 255].repeat(12));
             assert_eq!(&image.pixels()[48..], &[0, 0, 255, 255].repeat(3));
             m.write(second, &[0xe0, 0x07]).unwrap();
-            let next = b.image(0, 1792..1824, &mut m).unwrap();
+            let next = b
+                .image_cached(0, 1792..1824, &mut m, Some(&mut cache))
+                .unwrap();
+            assert!(!linear.upload_key().matches(&next));
             assert_eq!(&next.pixels()[48..], &[0, 255, 0, 255].repeat(3));
             assert_eq!(&image.pixels()[48..], &[0, 0, 255, 255].repeat(3));
             assert!(matches!(
@@ -376,6 +467,14 @@ mod tests {
                 Err(Error::Overlap)
             ));
         }
+    }
+
+    #[test]
+    fn source_and_pixels_share_the_retention_budget() {
+        let mut c = ImageCache::default();
+        assert_eq!(c.snapshot(&[8], MAX_RETAINED - 1).unwrap(), &[8]);
+        assert!(c.snapshot(&[8], MAX_RETAINED).is_none());
+        assert!(c.snapshot(&[8], usize::MAX).is_none());
     }
 
     #[test]

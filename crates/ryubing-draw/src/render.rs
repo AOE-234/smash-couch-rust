@@ -2,7 +2,7 @@
 //! work. Only a successful draw can publish pixels to the guest address space.
 use super::{
     Draw, MAX_OUTPUT_VERTICES, Vertex,
-    bindings::{Bindings, Image},
+    bindings::{Bindings, Image, ImageCache},
 };
 use ryubing_color::ColorTarget;
 pub use ryubing_color::{blend, viewport};
@@ -78,8 +78,13 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub struct Cache(VecDeque<Entry>);
-impl Cache {
+pub struct Cache {
+    programs: Programs,
+    image: ImageCache,
+}
+#[derive(Default)]
+struct Programs(VecDeque<Entry>);
+impl Programs {
     fn link(&mut self, v: &[u8], f: &[u8]) -> Result<&Program> {
         if v.len() > MAX_PROGRAM_BYTES || f.len() > MAX_PROGRAM_BYTES {
             return Err("The shader is too large.");
@@ -112,6 +117,8 @@ impl Cache {
             .map(|e| &e.program)
             .ok_or("The program cache is empty.")
     }
+}
+impl Cache {
     pub fn execute(
         &mut self,
         job: Job<'_>,
@@ -162,7 +169,7 @@ impl Cache {
                 .check(target.base, size, access)
                 .map_err(|_| "Cannot use this graphics buffer.")?;
         }
-        let program = self.link(vertex, fragment)?;
+        let program = self.programs.link(vertex, fragment)?;
         let vertices = draw
             .read_vertices(
                 program.needs_position(),
@@ -184,7 +191,12 @@ impl Cache {
             .texture_word()
             .map(|word| {
                 bindings
-                    .image(word, target.base..target.base + size as u64, memory)
+                    .image_cached(
+                        word,
+                        target.base..target.base + size as u64,
+                        memory,
+                        Some(&mut self.image),
+                    )
                     .map_err(|_| "The shader texture or its sampling settings are unavailable.")
             })
             .transpose()?;

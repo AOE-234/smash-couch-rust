@@ -1,9 +1,9 @@
 //! Convert checked, four-byte aligned Maxwell images to a single 2D Metal
-//! texture and sampler. Source pixels are always refreshed on a new draw.
+//! texture and sampler. Reuse requires an exact guest comparison on this draw.
 
 use super::*;
 use ryubing_draw::bindings::{
-    Image,
+    Image, UploadKey,
     sampled::{AddressMode, Bc, Filter, Format, MipFilter, Sampled},
 };
 
@@ -23,6 +23,7 @@ fn filter(value: Filter) -> MTLSamplerMinMagFilter {
 
 pub(super) struct Source {
     info: Sampled,
+    uploaded: UploadKey,
     texture: Object<dyn MTLTexture>,
     sampler: Object<dyn MTLSamplerState>,
 }
@@ -97,6 +98,7 @@ impl Source {
             .ok_or(Error::Allocation)?;
         Ok(Self {
             info,
+            uploaded: UploadKey::default(),
             texture,
             sampler,
         })
@@ -118,7 +120,8 @@ impl Source {
         if info.lod_bias_256 != 0 {
             return Err(Error::Format);
         }
-        let source = match previous {
+        let mut source = match previous {
+            Some(s) if s.info == info && s.uploaded.matches(image) => return Ok(s),
             Some(s) if s.info == info => s,
             _ => Self::new(device, info)?,
         };
@@ -138,6 +141,7 @@ impl Source {
                 .texture
                 .replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, stride);
         }
+        source.uploaded = image.upload_key();
         Ok(source)
     }
 
