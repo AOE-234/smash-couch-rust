@@ -46,6 +46,9 @@ pub fn run(launch: Launch) -> Result<()> {
         let mut last_close_status = None;
         let mut sound: Option<ryubing_audio_mac::Output> = None;
         while autoreleasepool(|_| -> Result<bool> {
+            player
+                .process
+                .advance_clock(super::counter(player.start.elapsed()));
             if refresh.take() {
                 player.process.display_refresh()
             }

@@ -4,7 +4,7 @@ use am::{Focus, Input, Notice, Output};
 
 /// One foreground application, one managed layer, and one display.
 /// No guest-supplied PID or service handle crosses the host boundary.
-const PID: u64 = 1;
+const PID: u64 = crate::PROCESS_ID;
 const LAYER: u64 = 1;
 pub(crate) struct Host {
     pub display: vi::State,
@@ -171,6 +171,7 @@ impl Process {
     }
     pub fn display_refresh(&mut self) {
         self.services.applet.host.vsync = true;
+        self.poll_waits();
     }
     pub fn update_controllers(
         &mut self,

@@ -26,7 +26,7 @@ impl nv::Host for Context<'_> {
         if size == 0 || self.transfer.is_none_or(|n| n != u64::from(size)) {
             return Err(NvResult::InvalidSize);
         }
-        NonZeroU64::new(1).ok_or(NvResult::InvalidState)
+        NonZeroU64::new(crate::PROCESS_ID).ok_or(NvResult::InvalidState)
     }
     fn valid(&self, b: Backing) -> bool {
         gpu::authorized(self.memory, b)

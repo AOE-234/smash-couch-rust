@@ -21,6 +21,7 @@ const HEAP_SIZE: u64 = 0x1_8000_0000;
 const TLS: u64 = 0x60_0000_0000;
 const STACK_TOP: u64 = 0x70_0000_0000;
 const MAX_THREADS: usize = 64;
+const PROCESS_ID: u64 = 0x51;
 const QUANTUM: u64 = 4096;
 
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +66,7 @@ enum Life {
     Dead,
 }
 struct Thread {
+    id: u64,
     cpu: Cpu,
     tls: u64,
     life: Life,
@@ -83,6 +85,7 @@ pub struct Process {
     stack_size: u64,
     counter: u64,
     next: usize,
+    last_thread_id: u64,
     previous: Option<usize>,
     exited: bool,
 }
@@ -188,6 +191,7 @@ impl Process {
             stack_size,
             counter: 0,
             next: 0,
+            last_thread_id: 0,
             previous: None,
             exited: false,
         };
@@ -198,7 +202,15 @@ impl Process {
         Ok(this)
     }
     fn create_thread(&mut self, pc: u64, arg: u64, sp: u64, priority: u8, core: u8) -> Result<u32> {
-        let id = self.threads.len();
+        // A thread slot is reusable only after its handle and every active
+        // wait on it have gone away. Handles carry independent generations.
+        let id = self
+            .threads
+            .iter()
+            .enumerate()
+            .position(|(i, t)| t.life == Life::Dead && !self.references_thread(i))
+            .unwrap_or(self.threads.len());
+        let serial = self.last_thread_id.checked_add(1).ok_or(Error::Resource)?;
         if id >= MAX_THREADS {
             return Err(Error::Resource);
         }
@@ -220,7 +232,8 @@ impl Process {
             ..Cpu::new()
         };
         cpu.x[0] = arg;
-        self.threads.push(Thread {
+        let replacement = Thread {
+            id: serial,
             cpu,
             tls,
             life: Life::New,
@@ -228,8 +241,32 @@ impl Process {
             cancel_pending: false,
             priority,
             core,
-        });
+        };
+        if id < self.threads.len() {
+            self.threads[id] = replacement;
+            if self.previous == Some(id) {
+                self.previous = None;
+            }
+        } else {
+            self.threads.push(replacement);
+        }
+        self.last_thread_id = serial;
         Ok(handle)
+    }
+    fn references_thread(&self, id: usize) -> bool {
+        self.objects
+            .values()
+            .chain(self.threads.iter().flat_map(|t| &t.waits))
+            .any(|o| matches!(o,Object::Thread(n) if *n==id))
+    }
+    fn retire_thread(&mut self, id: usize) -> Result<()> {
+        let t = &mut self.threads[id];
+        if t.life != Life::Dead {
+            self.memory.unmap(t.tls, PAGE, State::ThreadLocal)?;
+            t.waits.clear();
+            t.life = Life::Dead;
+        }
+        Ok(())
     }
     pub fn cpu(&self, index: usize) -> Option<&Cpu> {
         self.threads.get(index).map(|t| &t.cpu)
@@ -260,13 +297,19 @@ impl Process {
     pub fn title_id(&self) -> u64 {
         self.title_id
     }
+    /// Resolve timeouts before introducing a new host event. Service calls
+    /// rescan waiters at the tick where a guest-visible signal is delivered.
+    pub fn advance_clock(&mut self, now: u64) {
+        self.counter = self.counter.max(now);
+        self.poll_waits();
+    }
     /// The caller supplies elapsed ticks at KernelConstants.CounterFrequency.
     /// Individual slices cannot monopolize the launcher or its stop channel.
     pub fn run(&mut self, budget: u64, counter: u64) -> Result<Run> {
         if self.exited {
             return Ok(Run::Exited);
         }
-        self.counter = self.counter.max(counter);
+        self.advance_clock(counter);
         let mut left = budget;
         while left > 0 {
             for t in &mut self.threads {
@@ -274,13 +317,17 @@ impl Process {
                     t.life = Life::Ready
                 }
             }
-            self.poll_waits();
             let n = self.threads.len();
             let Some(index) = (0..n)
                 .map(|off| (self.next + off) % n)
-                .find(|&i| self.threads[i].life == Life::Ready)
+                .filter(|&i| self.threads[i].life == Life::Ready)
+                .min_by_key(|&i| self.threads[i].priority)
             else {
-                if self.threads.iter().all(|t| t.life == Life::Dead) {
+                if self
+                    .threads
+                    .iter()
+                    .all(|t| matches!(t.life, Life::Dead | Life::New))
+                {
                     self.exited = true;
                     return Ok(Run::Exited);
                 }
@@ -316,6 +363,7 @@ impl Process {
                     Outcome::BudgetExhausted => return Ok(Run::Budget),
                     Outcome::Svc { immediate, .. } => {
                         self.supervise(index, immediate)?;
+                        self.poll_waits();
                         if self.exited {
                             return Ok(Run::Exited);
                         }
@@ -333,3 +381,6 @@ impl Process {
         Ok(Run::Budget)
     }
 }
+
+#[cfg(test)]
+mod scheduling;

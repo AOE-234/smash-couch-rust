@@ -186,32 +186,57 @@ impl AddressSpace {
         self.blocks.remove(&start);
         Ok(())
     }
+    /// Resizing a heap preserves each existing protection boundary. Validate
+    /// the complete old span before removing a single page or changing a map.
     pub fn resize_heap(&mut self, start: u64, old: u64, new: u64) -> Result<()> {
-        if old == new {
-            return Ok(());
-        }
         if old == 0 {
+            if new == 0 {
+                return Ok(());
+            }
             return self.map(start, new, State::Heap, Permissions::ReadWrite);
         }
-        if new == 0 {
-            return self.unmap(start, old, State::Heap);
-        }
-        let end = Self::range(start, new)?;
-        let block = self.blocks.get(&start).ok_or(Fault::Unmapped)?;
-        if block.size != old || block.state != State::Heap {
-            return Err(Fault::Range);
+        let old_end = Self::range(start, old)?;
+        let end = if new == 0 {
+            start
+        } else {
+            Self::range(start, new)?
+        };
+        let mut cursor = start;
+        while cursor < old_end {
+            let b = self.blocks.get(&cursor).ok_or(Fault::Unmapped)?;
+            if b.state != State::Heap || b.end() > old_end {
+                return Err(Fault::Range);
+            }
+            cursor = b.end();
         }
         if new > old {
-            if let Some((next, _)) = self.blocks.range((start + 1)..).next()
-                && *next < end
-            {
+            // Extending a read-only or transfer-memory block must never
+            // propagate its permissions into freshly allocated storage.
+            let extra = new - old;
+            if self.blocks.range(old_end..end).next().is_some() {
                 return Err(Fault::Overlap);
             }
-        } else {
-            self.pages
-                .retain(|addr, _| *addr < end || *addr >= start + old);
+            let last = self.query(old_end - 1);
+            if last.permissions == Permissions::ReadWrite {
+                self.blocks
+                    .get_mut(&last.start)
+                    .ok_or(Fault::Unmapped)?
+                    .size += extra;
+            } else {
+                self.map(old_end, extra, State::Heap, Permissions::ReadWrite)?;
+            }
+        } else if new < old {
+            self.pages.retain(|addr, _| *addr < end || *addr >= old_end);
+            self.blocks
+                .retain(|addr, _| *addr < end || *addr >= old_end);
+            if end != start {
+                let last = self.query(end - 1);
+                self.blocks
+                    .get_mut(&last.start)
+                    .ok_or(Fault::Unmapped)?
+                    .size = end - last.start;
+            }
         }
-        self.blocks.get_mut(&start).ok_or(Fault::Unmapped)?.size = new;
         Ok(())
     }
     /// Split one mapping without making writable guest pages executable.
@@ -264,7 +289,8 @@ impl AddressSpace {
         for b in self.blocks.values() {
             if let Some(mut prev) = merged.last_entry() {
                 let prev = prev.get_mut();
-                if prev.end() == b.start
+                if b.state == State::Heap
+                    && prev.end() == b.start
                     && prev.state == b.state
                     && prev.permissions == b.permissions
                 {
@@ -435,6 +461,45 @@ mod tests {
         assert!(m.write(PAGE * 2, &[1]).is_err());
         m.protect(PAGE * 2, PAGE, Permissions::ReadWrite).unwrap();
         assert_eq!(m.query(PAGE).size, 3 * PAGE);
+    }
+    #[test]
+    fn protection_preserves_independent_shared_mappings() {
+        let mut m = AddressSpace::new();
+        for p in [PAGE, 2 * PAGE] {
+            m.map(p, PAGE, State::Shared, Permissions::Read).unwrap();
+        }
+        m.resize_heap(3 * PAGE, 0, 3 * PAGE).unwrap();
+        m.protect(4 * PAGE, PAGE, Permissions::None).unwrap();
+        m.update_shared_page(2 * PAGE, 0, &[57]).unwrap();
+        assert_eq!(m.bytes::<1>(2 * PAGE).unwrap(), [57]);
+        assert_eq!(
+            m.update_shared_page(PAGE, PAGE as usize, &[37]),
+            Err(Fault::Range)
+        );
+        m.unmap(PAGE, PAGE, State::Shared).unwrap();
+        m.unmap(2 * PAGE, PAGE, State::Shared).unwrap();
+    }
+    #[test]
+    fn resizing_across_a_split_preserves_only_surviving_pages() {
+        let mut m = AddressSpace::new();
+        m.resize_heap(PAGE, 0, 3 * PAGE).unwrap();
+        m.write(3 * PAGE, &[42]).unwrap();
+        m.protect(2 * PAGE, 2 * PAGE, Permissions::Read).unwrap();
+        m.resize_heap(PAGE, 3 * PAGE, 4 * PAGE).unwrap();
+        assert_eq!(m.query(2 * PAGE).permissions, Permissions::Read);
+        m.write(4 * PAGE, &[27]).unwrap();
+        m.resize_heap(PAGE, 4 * PAGE, 2 * PAGE).unwrap();
+        assert_eq!(m.query(2 * PAGE).size, PAGE);
+        m.resize_heap(PAGE, 2 * PAGE, 4 * PAGE).unwrap();
+        assert_eq!(m.bytes::<1>(3 * PAGE).unwrap(), [0]);
+        assert_eq!(m.bytes::<1>(4 * PAGE).unwrap(), [0]);
+        m.map(5 * PAGE, PAGE, State::Stack, Permissions::ReadWrite)
+            .unwrap();
+        assert_eq!(m.resize_heap(PAGE, 4 * PAGE, 5 * PAGE), Err(Fault::Overlap));
+        assert_eq!(m.query(4 * PAGE).state, State::Heap);
+        m.resize_heap(PAGE, 4 * PAGE, 0).unwrap();
+        assert_eq!(m.query(PAGE).state, State::Unmapped);
+        assert_eq!(m.query(5 * PAGE).state, State::Stack);
     }
     #[test]
     fn shrink_discards_guest_bytes() {

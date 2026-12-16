@@ -64,7 +64,11 @@ impl Process {
             let Life::Waiting(until) = self.threads[id].life else {
                 continue;
             };
-            let fired = self.signaled_index(&self.threads[id].waits);
+            let fired = if until == u64::MAX || self.counter < until {
+                self.signaled_index(&self.threads[id].waits)
+            } else {
+                None
+            };
             let thread = &mut self.threads[id];
             if fired.is_none() && self.counter < until {
                 continue;
@@ -274,7 +278,7 @@ impl Process {
                 None => INVALID_HANDLE,
             },
             0xa => {
-                self.threads[i].life = Life::Dead;
+                self.retire_thread(i)?;
                 return Ok(());
             }
             0xb => {
@@ -368,7 +372,19 @@ impl Process {
                 if let Some(Object::Transfer { start, size }) = self.objects.get(x[0] as u32) {
                     self.memory.protect(*start, *size, Permissions::ReadWrite)?;
                 }
+                let abandoned = match self.objects.get(x[0] as u32) {
+                    Some(Object::Thread(t)) if self.threads[*t].life == Life::New => Some(*t),
+                    _ => None,
+                };
                 if self.services.close(&mut self.objects, x[0] as u32) {
+                    if let Some(t) = abandoned
+                        && !self
+                            .objects
+                            .values()
+                            .any(|o| matches!(o,Object::Thread(n) if *n==t))
+                    {
+                        self.retire_thread(t)?;
+                    }
                     0
                 } else {
                     INVALID_HANDLE
@@ -412,7 +428,7 @@ impl Process {
             0x22 => self.sync_request(x[2] as u32, x[0], x[1] as usize)?,
             0x24 => {
                 if x[1] as u32 == CURRENT_PROCESS || thread_index(self, i, x[1] as u32).is_some() {
-                    value = 0x51;
+                    value = crate::PROCESS_ID;
                     0
                 } else {
                     INVALID_HANDLE
@@ -420,7 +436,7 @@ impl Process {
             }
             0x25 => match thread_index(self, i, x[1] as u32) {
                 Some(t) => {
-                    value = t as u64 + 1;
+                    value = self.threads[t].id;
                     0
                 }
                 None => INVALID_HANDLE,
