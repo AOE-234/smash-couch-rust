@@ -103,6 +103,12 @@ pub struct Cpu {
     pub sp: u64,
     pub pc: u64,
     pub nzcv: Nzcv,
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
+    pub tpidr2_el0: u64,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub counter: u64,
 }
 
 /// Sign-extend a field with a known width in 1..=64.
@@ -155,6 +161,49 @@ impl Cpu {
         } else {
             self.put(reg, value, bits);
         }
+    }
+
+    // InstEmitSystem.cs. The kernel supplies the private TLS pointer and
+    // 19.2 MHz clock. Neither the host clock nor host registers are exposed.
+    fn system(&mut self, op: u32) -> bool {
+        let rt = op & 31;
+        let value = match op & !31 {
+            0xd53b_d040 => self.tpidr_el0,
+            0xd53b_d060 => self.tpidrro_el0,
+            0xd53b_d0a0 => self.tpidr2_el0,
+            0xd53b_e000 => 19_200_000,
+            0xd53b_e020 | 0xd53b_e040 => self.counter,
+            0xd53b_4200 => (self.nzcv.bits() as u64) << 28,
+            0xd53b_4400 => self.fpcr as u64,
+            0xd53b_4420 => self.fpsr as u64,
+            0xd51b_d040 => {
+                self.tpidr_el0 = self.zr(rt);
+                return true;
+            }
+            0xd51b_d0a0 => {
+                self.tpidr2_el0 = self.zr(rt);
+                return true;
+            }
+            0xd51b_4200 => {
+                self.nzcv = Nzcv::from_bits((self.zr(rt) >> 28) as u8);
+                return true;
+            }
+            0xd51b_4400 => {
+                self.fpcr = self.zr(rt) as u32;
+                return true;
+            }
+            0xd51b_4420 => {
+                self.fpsr = self.zr(rt) as u32;
+                return true;
+            }
+            // Ordered interpreter loads/stores need no extra host barriers.
+            _ if matches!(op & 0xffff_f0ff, 0xd503_309f | 0xd503_30bf) || op == 0xd503_3fdf => {
+                return true;
+            }
+            _ => return false,
+        };
+        self.put(rt, value, 64);
+        true
     }
 
     fn invalid<E>(&self, opcode: u32) -> Outcome<E> {
@@ -218,7 +267,7 @@ impl Cpu {
             _ => {}
         }
 
-        if op == 0xd503_201f {
+        if op == 0xd503_201f || self.system(op) {
             self.pc = next;
             return Outcome::Continue;
         }

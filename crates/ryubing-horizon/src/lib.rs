@@ -1,0 +1,302 @@
+//! Port of Ryubing's HLE process, memory and service boundary. One host
+//! thread schedules guest threads cooperatively. Unimplemented operations
+//! stop with an explicit reason instead of returning fabricated game state.
+#![forbid(unsafe_code)]
+pub mod handles;
+pub mod memory;
+mod service;
+mod supervisor;
+use handles::Handles;
+use memory::{AddressSpace, Fault, PAGE, Permissions, State, align};
+use ryubing_cpu::{Cpu, Outcome};
+use ryubing_loader::{Kind, ProcessImage};
+use service::{Object, Services};
+
+pub const COUNTER_HZ: u64 = 19_200_000;
+pub const HID_SIZE: usize = 0x40000;
+const CODE: u64 = 0x0850_0000;
+const HEAP: u64 = 0x40_0000_0000;
+const HEAP_SIZE: u64 = 0x1_8000_0000;
+const TLS: u64 = 0x60_0000_0000;
+const STACK_TOP: u64 = 0x70_0000_0000;
+const MAX_THREADS: usize = 64;
+const QUANTUM: u64 = 4096;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Memory(#[from] Fault),
+    #[error("This preview only supports 64-bit programs.")]
+    Architecture,
+    #[error("The program has no valid entry point.")]
+    Entry,
+    #[error("The program needs more kernel resources than this preview has.")]
+    Resource,
+    #[error("The CPU port cannot execute instruction {opcode:#010x} at {pc:#x} yet.")]
+    Instruction { pc: u64, opcode: u32 },
+    #[error("The program requested a debug break at {0:#x}.")]
+    Break(u64),
+    #[error("The program needs a kernel function that has not been ported yet ({0:#x}).")]
+    Syscall(u16),
+    #[error("The program needs an unported system service ({0}, request {1}).")]
+    Service(&'static str, u32),
+    #[error("The program sent an invalid system service request.")]
+    Ipc,
+    #[error("The program stopped with no runnable thread.")]
+    Stalled,
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    Budget,
+    WaitingUntil(u64),
+    Exited,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    New,
+    Ready,
+    Sleep(u64),
+    Dead,
+}
+struct Thread {
+    cpu: Cpu,
+    tls: u64,
+    life: Life,
+    priority: u8,
+    core: u8,
+}
+pub struct Process {
+    pub memory: AddressSpace,
+    threads: Vec<Thread>,
+    objects: Handles<Object>,
+    services: Services,
+    heap_size: u64,
+    title_id: u64,
+    stack_size: u64,
+    counter: u64,
+    next: usize,
+    exited: bool,
+}
+impl Process {
+    pub fn load(image: ProcessImage) -> Result<Self> {
+        let mut memory = AddressSpace::new();
+        let mut base = CODE;
+        let mut entry = None;
+        let mut priority = 44;
+        let mut core = 0;
+        let mut title_id = 0;
+        let mut stack_size = 0x10_0000u64;
+        if let Some(meta) = image.metadata {
+            if !meta.is_64_bit() {
+                return Err(Error::Architecture);
+            }
+            title_id = meta.title_id;
+            priority = meta.priority;
+            core = meta.default_core;
+            stack_size = meta.stack_size as u64;
+        }
+        for (_, module) in image.modules {
+            if let Some(k) = module.kip.as_ref() {
+                if k.flags & 8 == 0 {
+                    return Err(Error::Architecture);
+                }
+                title_id = k.program_id;
+                priority = k.priority;
+                core = k.core;
+                stack_size = k.stack_size as u64;
+                base = 0x0800_0000;
+            }
+            if module.kind == Kind::Nro && entry.is_some() {
+                return Err(Error::Entry);
+            }
+            let start = base
+                .checked_add(module.text.offset as u64)
+                .ok_or(Fault::Range)?;
+            if entry.is_none() {
+                entry = Some(start)
+            }
+            let end = base
+                .checked_add(module.footprint())
+                .and_then(align)
+                .filter(|p| *p <= HEAP)
+                .ok_or(Fault::Range)?;
+            let code_size = align(module.text.data.len() as u64).ok_or(Fault::Range)?;
+            memory.map_image(
+                start,
+                &module.text.data,
+                code_size,
+                State::CodeStatic,
+                Permissions::ReadExecute,
+            )?;
+            if !module.ro.data.is_empty() {
+                memory.map_image(
+                    base + module.ro.offset as u64,
+                    &module.ro.data,
+                    align(module.ro.data.len() as u64).ok_or(Fault::Range)?,
+                    State::CodeStatic,
+                    Permissions::Read,
+                )?;
+            }
+            // Anonymous BSS pages remain zero until the first write.
+            if !module.data.data.is_empty() || module.bss_size > 0 {
+                let rw = if module.data.data.is_empty() {
+                    module.bss_offset as u64
+                } else {
+                    module.data.offset as u64
+                };
+                let rw = rw & !(PAGE - 1);
+                if !module.data.data.is_empty() && rw != module.data.offset as u64 {
+                    return Err(Fault::Alignment.into());
+                }
+                memory.map_image(
+                    base + rw,
+                    &module.data.data,
+                    end.checked_sub(base + rw).ok_or(Fault::Range)?,
+                    State::CodeMutable,
+                    Permissions::ReadWrite,
+                )?;
+            }
+            base = end;
+        }
+        let pc = entry.ok_or(Error::Entry)?;
+        if stack_size == 0 || stack_size > 64 * 1024 * 1024 || priority >= 64 || core >= 4 {
+            return Err(Error::Entry);
+        }
+        let stack_size = align(stack_size).ok_or(Fault::Range)?;
+        memory.map(
+            STACK_TOP - stack_size,
+            stack_size,
+            State::Stack,
+            Permissions::ReadWrite,
+        )?;
+        let mut this = Self {
+            memory,
+            threads: vec![],
+            objects: Handles::new(1024).ok_or(Error::Resource)?,
+            services: Services::new(),
+            heap_size: 0,
+            title_id,
+            stack_size,
+            counter: 0,
+            next: 0,
+            exited: false,
+        };
+        let handle = this.create_thread(pc, 0, STACK_TOP, priority, core)?;
+        this.threads[0].cpu.x[1] = handle as u64;
+        this.threads[0].life = Life::Ready;
+        Ok(this)
+    }
+    fn create_thread(&mut self, pc: u64, arg: u64, sp: u64, priority: u8, core: u8) -> Result<u32> {
+        let id = self.threads.len();
+        if id >= MAX_THREADS {
+            return Err(Error::Resource);
+        }
+        if pc & 3 != 0 || sp & 15 != 0 || priority >= 64 || core >= 4 {
+            return Err(Error::Entry);
+        }
+        self.memory.check(pc, 4, Permissions::ReadExecute)?;
+        let tls = TLS + PAGE * id as u64;
+        self.memory
+            .map(tls, PAGE, State::ThreadLocal, Permissions::ReadWrite)?;
+        let Some(handle) = self.objects.insert(Object::Thread(id)) else {
+            self.memory.unmap(tls, PAGE, State::ThreadLocal)?;
+            return Err(Error::Resource);
+        };
+        let mut cpu = Cpu {
+            pc,
+            sp,
+            tpidrro_el0: tls,
+            ..Cpu::new()
+        };
+        cpu.x[0] = arg;
+        self.threads.push(Thread {
+            cpu,
+            tls,
+            life: Life::New,
+            priority,
+            core,
+        });
+        Ok(handle)
+    }
+    pub fn cpu(&self, index: usize) -> Option<&Cpu> {
+        self.threads.get(index).map(|t| &t.cpu)
+    }
+    pub fn set_input(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != HID_SIZE {
+            return Err(Fault::Range.into());
+        }
+        self.services.hid.copy_from_slice(bytes);
+        for &addr in &self.services.mappings {
+            self.memory.update_shared(addr, bytes)?;
+        }
+        Ok(())
+    }
+    pub fn title_id(&self) -> u64 {
+        self.title_id
+    }
+    /// The caller supplies elapsed ticks at KernelConstants.CounterFrequency.
+    /// Individual slices cannot monopolize the launcher or its stop channel.
+    pub fn run(&mut self, budget: u64, counter: u64) -> Result<Run> {
+        if self.exited {
+            return Ok(Run::Exited);
+        }
+        self.counter = self.counter.max(counter);
+        let mut left = budget;
+        while left > 0 {
+            for t in &mut self.threads {
+                if matches!(t.life,Life::Sleep(until) if until<=self.counter) {
+                    t.life = Life::Ready
+                }
+            }
+            let n = self.threads.len();
+            let Some(index) = (0..n)
+                .map(|off| (self.next + off) % n)
+                .find(|&i| self.threads[i].life == Life::Ready)
+            else {
+                if self.threads.iter().all(|t| t.life == Life::Dead) {
+                    self.exited = true;
+                    return Ok(Run::Exited);
+                }
+                return self
+                    .threads
+                    .iter()
+                    .filter_map(|t| {
+                        if let Life::Sleep(at) = t.life {
+                            Some(at)
+                        } else {
+                            None
+                        }
+                    })
+                    .min()
+                    .map(Run::WaitingUntil)
+                    .ok_or(Error::Stalled);
+            };
+            self.next = (index + 1) % n;
+            self.threads[index].cpu.counter = self.counter;
+            for _ in 0..left.min(QUANTUM) {
+                left -= 1;
+                let report = self.threads[index].cpu.step(&mut self.memory);
+                match report {
+                    Outcome::Continue => (),
+                    Outcome::BudgetExhausted => return Ok(Run::Budget),
+                    Outcome::Svc { immediate, .. } => {
+                        self.supervise(index, immediate)?;
+                        if self.exited {
+                            return Ok(Run::Exited);
+                        }
+                        break;
+                    }
+                    Outcome::Break { pc, .. } => return Err(Error::Break(pc)),
+                    Outcome::InvalidOpcode { pc, opcode } => {
+                        return Err(Error::Instruction { pc, opcode });
+                    }
+                    Outcome::MemoryError { error, .. } => return Err(error.into()),
+                    Outcome::AddressFault { .. } => return Err(Fault::Range.into()),
+                }
+            }
+        }
+        Ok(Run::Budget)
+    }
+}

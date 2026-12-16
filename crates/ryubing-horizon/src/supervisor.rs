@@ -1,0 +1,395 @@
+//! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
+//! Only a bounded subset is implemented. Unsupported calls stop the process.
+use crate::{
+    COUNTER_HZ, Error, HEAP, HEAP_SIZE, HID_SIZE, Life, MAX_THREADS, Object, Process, Result,
+    STACK_TOP, Thread,
+    handles::{CURRENT_PROCESS, CURRENT_THREAD},
+    memory::{LIMIT, Permissions, State},
+    service::Service,
+};
+use ryubing_cpu::Memory;
+use ryubing_ipc::Request;
+use std::{cell::Cell, rc::Rc};
+
+const fn kernel(description: u64) -> u64 {
+    1 | (description << 9)
+}
+const INVALID_SIZE: u64 = kernel(101);
+const INVALID_ADDRESS: u64 = kernel(102);
+const OUT_OF_MEMORY: u64 = kernel(104);
+const TABLE_FULL: u64 = kernel(105);
+const INVALID_MEMORY: u64 = kernel(106);
+const PERMISSION: u64 = kernel(108);
+const INVALID_HANDLE: u64 = kernel(114);
+const TIMEOUT: u64 = kernel(117);
+const INVALID_ENUM: u64 = kernel(120);
+const NOT_FOUND: u64 = kernel(121);
+const INVALID_STATE: u64 = kernel(125);
+
+fn thread_index(this: &Process, current: usize, h: u32) -> Option<usize> {
+    if h == CURRENT_THREAD {
+        return Some(current);
+    }
+    if let Some(Object::Thread(t)) = this.objects.get(h) {
+        Some(*t)
+    } else {
+        None
+    }
+}
+fn ticks(nanos: u64) -> u64 {
+    ((nanos as u128 * COUNTER_HZ as u128).div_ceil(1_000_000_000)) as u64
+}
+fn ready(thread: &Thread) -> bool {
+    thread.life == Life::Dead
+}
+
+impl Process {
+    fn sync_request(&mut self, h: u32, addr: u64, size: usize) -> Result<u64> {
+        if !matches!(self.objects.get(h), Some(Object::Channel(_))) {
+            return Ok(INVALID_HANDLE);
+        }
+        if size == 0 || size > 0x10000 {
+            return Ok(INVALID_SIZE);
+        }
+        if self
+            .memory
+            .check(addr, size, Permissions::ReadWrite)
+            .is_err()
+        {
+            return Ok(INVALID_MEMORY);
+        }
+        let mut buf = vec![0; size];
+        self.memory.read(addr, &mut buf)?;
+        let req = Request::decode(&buf, addr, false).map_err(|_| Error::Ipc)?;
+        let mut ids = None;
+        if matches!(self.objects.get(h), Some(Object::Channel(Service::Hid)))
+            && req.command_id == Some(102)
+        {
+            let (where_, length) = req.descriptors.input_buffer(0).ok_or(Error::Ipc)?;
+            if length == 0 || length > 40 || length % 4 != 0 {
+                return Err(Error::Ipc);
+            }
+            let mut list = Vec::new();
+            for off in (0..length).step_by(4) {
+                let id = u32::from_le_bytes(
+                    self.memory
+                        .bytes(where_.checked_add(off).ok_or(Error::Ipc)?)?,
+                );
+                if !matches!(id, 0..=7 | 0x10 | 0x20) {
+                    return Err(Error::Ipc);
+                }
+                list.push(id);
+            }
+            ids = Some(list);
+        }
+        let reply = self.services.route(&mut self.objects, h, addr, &buf, ids)?;
+        self.memory.write(addr, &reply)?;
+        Ok(0)
+    }
+    pub(super) fn supervise(&mut self, i: usize, svc: u16) -> Result<()> {
+        let x = self.threads[i].cpu.x;
+        let mut value = 0;
+        let mut second = 0;
+        let status = match svc {
+            1 => {
+                if x[1] & 0xffff_fffe_001f_ffff != 0 {
+                    INVALID_SIZE
+                } else if x[1] > HEAP_SIZE
+                    || self.memory.resize_heap(HEAP, self.heap_size, x[1]).is_err()
+                {
+                    OUT_OF_MEMORY
+                } else {
+                    self.heap_size = x[1];
+                    value = HEAP;
+                    0
+                }
+            }
+            2 => {
+                let perm = match x[2] {
+                    0 => Some(Permissions::None),
+                    1 => Some(Permissions::Read),
+                    3 => Some(Permissions::ReadWrite),
+                    _ => None,
+                };
+                if let Some(p) = perm {
+                    if self.memory.protect(x[0], x[1], p).is_ok() {
+                        0
+                    } else {
+                        INVALID_MEMORY
+                    }
+                } else {
+                    PERMISSION
+                }
+            }
+            6 => {
+                let block = self.memory.query(x[2]);
+                if self.memory.write(x[0], &block.info()).is_err() {
+                    INVALID_ADDRESS
+                } else {
+                    0
+                }
+            }
+            7 => {
+                self.exited = true;
+                return Ok(());
+            }
+            8 => {
+                let chosen = if x[5] as i32 == -2 {
+                    self.threads[i].core as u64
+                } else {
+                    x[5]
+                };
+                if x[4] >= 64 || chosen > 3 {
+                    INVALID_ENUM
+                } else {
+                    match self.create_thread(x[1], x[2], x[3], x[4] as u8, chosen as u8) {
+                        Ok(handle) => {
+                            value = handle as u64;
+                            0
+                        }
+                        Err(Error::Resource) => TABLE_FULL,
+                        _ => INVALID_ADDRESS,
+                    }
+                }
+            }
+            9 => match thread_index(self, i, x[0] as u32) {
+                Some(t) if self.threads[t].life == Life::New => {
+                    self.threads[t].life = Life::Ready;
+                    0
+                }
+                Some(_) => INVALID_STATE,
+                None => INVALID_HANDLE,
+            },
+            0xa => {
+                self.threads[i].life = Life::Dead;
+                return Ok(());
+            }
+            0xb => {
+                if x[0] as i64 > 0 {
+                    self.threads[i].life = Life::Sleep(self.counter.saturating_add(ticks(x[0])))
+                }
+                return Ok(());
+            }
+            0xc => match thread_index(self, i, x[1] as u32) {
+                Some(t) => {
+                    value = self.threads[t].priority as u64;
+                    0
+                }
+                None => INVALID_HANDLE,
+            },
+            0xd => match thread_index(self, i, x[0] as u32) {
+                Some(t) if x[1] < 64 => {
+                    self.threads[t].priority = x[1] as u8;
+                    0
+                }
+                Some(_) => INVALID_ENUM,
+                None => INVALID_HANDLE,
+            },
+            0xe => match thread_index(self, i, x[2] as u32) {
+                Some(t) => {
+                    value = self.threads[t].core as u64;
+                    second = 1 << value;
+                    0
+                }
+                None => INVALID_HANDLE,
+            },
+            0x10 => self.threads[i].core as u64,
+            0x11 | 0x12 | 0x17 => match self.objects.get(x[0] as u32) {
+                Some(Object::Event { flag, writable }) if svc != 0x11 || *writable => {
+                    if svc == 0x17 && !flag.get() {
+                        INVALID_STATE
+                    } else {
+                        flag.set(svc == 0x11);
+                        0
+                    }
+                }
+                _ => INVALID_HANDLE,
+            },
+            0x13 | 0x14 => {
+                if !matches!(self.objects.get(x[0] as u32), Some(Object::HidMemory)) {
+                    INVALID_HANDLE
+                } else if x[2] != HID_SIZE as u64 {
+                    INVALID_SIZE
+                } else if svc == 0x14 {
+                    if self.memory.unmap(x[1], x[2], State::Shared).is_ok() {
+                        self.services.mappings.retain(|p| *p != x[1]);
+                        0
+                    } else {
+                        INVALID_MEMORY
+                    }
+                } else if x[3] != 1 {
+                    PERMISSION
+                } else if self.services.mappings.len() >= 16 {
+                    OUT_OF_MEMORY
+                } else if self
+                    .memory
+                    .map_image(
+                        x[1],
+                        &self.services.hid,
+                        x[2],
+                        State::Shared,
+                        Permissions::Read,
+                    )
+                    .is_ok()
+                {
+                    self.services.mappings.push(x[1]);
+                    0
+                } else {
+                    INVALID_MEMORY
+                }
+            }
+            0x16 => {
+                if self.objects.close(x[0] as u32).is_some() {
+                    0
+                } else {
+                    INVALID_HANDLE
+                }
+            }
+            0x18 => {
+                if x[2] > 64 {
+                    INVALID_SIZE
+                } else {
+                    let mut outcome = TIMEOUT;
+                    for n in 0..x[2] {
+                        let Some(p) = x[1].checked_add(n * 4) else {
+                            outcome = INVALID_ADDRESS;
+                            break;
+                        };
+                        let Ok(b) = self.memory.bytes::<4>(p) else {
+                            outcome = INVALID_ADDRESS;
+                            break;
+                        };
+                        let signalled = match self.objects.get(u32::from_le_bytes(b)) {
+                            Some(Object::Event {
+                                flag,
+                                writable: false,
+                            }) => flag.get(),
+                            Some(Object::Thread(t)) => ready(&self.threads[*t]),
+                            _ => {
+                                outcome = INVALID_HANDLE;
+                                break;
+                            }
+                        };
+                        if signalled && outcome != 0 {
+                            value = n;
+                            outcome = 0;
+                        }
+                    }
+                    // Blocking waits need the full synchronization manager.
+                    if outcome == TIMEOUT && x[3] != 0 {
+                        return Err(Error::Syscall(svc));
+                    }
+                    outcome
+                }
+            }
+            0x1e => self.counter,
+            0x1f => match self.memory.string(x[1], 12) {
+                Ok(name) if name == "sm:" => {
+                    match self.objects.insert(Object::Channel(Service::Manager)) {
+                        Some(id) => {
+                            value = id as u64;
+                            0
+                        }
+                        None => TABLE_FULL,
+                    }
+                }
+                Ok(_) => NOT_FOUND,
+                Err(_) => INVALID_ADDRESS,
+            },
+            0x21 => self.sync_request(x[0] as u32, self.threads[i].tls, 0x100)?,
+            0x22 => self.sync_request(x[2] as u32, x[0], x[1] as usize)?,
+            0x24 => {
+                if x[1] as u32 == CURRENT_PROCESS || thread_index(self, i, x[1] as u32).is_some() {
+                    value = 0x51;
+                    0
+                } else {
+                    INVALID_HANDLE
+                }
+            }
+            0x25 => match thread_index(self, i, x[1] as u32) {
+                Some(t) => {
+                    value = t as u64 + 1;
+                    0
+                }
+                None => INVALID_HANDLE,
+            },
+            0x26 => return Err(Error::Break(self.threads[i].cpu.pc.wrapping_sub(4))),
+            0x27 => {
+                // Debug output is optional. Never copy user content to host logs.
+                if x[1] > 0x10000 {
+                    INVALID_SIZE
+                } else if self
+                    .memory
+                    .check(x[0], x[1] as usize, Permissions::Read)
+                    .is_err()
+                {
+                    INVALID_ADDRESS
+                } else {
+                    0
+                }
+            }
+            0x29 => {
+                let info = match x[1] as u32 {
+                    0 => Some(0xf),
+                    1 => Some(0xffff_ffff_ffff_ffff),
+                    4 => Some(HEAP),
+                    5 => Some(HEAP_SIZE),
+                    6 => Some(512 * 1024 * 1024),
+                    7 => Some(self.memory.allocated()),
+                    8 => Some(0),
+                    12 => Some(0x800_0000),
+                    13 => Some(LIMIT - 0x800_0000),
+                    14 => Some(STACK_TOP - self.stack_size),
+                    15 => Some(self.stack_size),
+                    18 => Some(self.title_id),
+                    23 => Some(1),
+                    24 => Some((MAX_THREADS - self.threads.len()) as u64),
+                    _ => None,
+                };
+                match info {
+                    Some(v) => {
+                        value = v;
+                        0
+                    }
+                    None => INVALID_ENUM,
+                }
+            }
+            0x45 => {
+                let flag = Rc::new(Cell::new(false));
+                match self.objects.insert(Object::Event {
+                    flag: flag.clone(),
+                    writable: true,
+                }) {
+                    None => TABLE_FULL,
+                    Some(w) => match self.objects.insert(Object::Event {
+                        flag,
+                        writable: false,
+                    }) {
+                        Some(r) => {
+                            value = w as u64;
+                            second = r as u64;
+                            0
+                        }
+                        None => {
+                            self.objects.close(w);
+                            TABLE_FULL
+                        }
+                    },
+                }
+            }
+            _ => return Err(Error::Syscall(svc)),
+        };
+        let cpu = &mut self.threads[i].cpu;
+        cpu.x[0] = status;
+        if matches!(
+            svc,
+            1 | 6 | 8 | 0xc | 0xe | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 | 0x45
+        ) {
+            cpu.x[1] = value
+        }
+        if matches!(svc, 0xe | 0x45) {
+            cpu.x[2] = second
+        }
+        Ok(())
+    }
+}

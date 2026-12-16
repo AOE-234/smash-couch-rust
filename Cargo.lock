@@ -463,6 +463,20 @@ name = "ryubing-fifo"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-hid"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-horizon"
+version = "0.1.0"
+dependencies = [
+ "ryubing-cpu",
+ "ryubing-ipc",
+ "ryubing-loader",
+ "thiserror",
+]
+
+[[package]]
 name = "ryubing-ipc"
 version = "0.1.0"
 

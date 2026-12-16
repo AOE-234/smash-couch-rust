@@ -63,14 +63,14 @@ the end of the address space are rejected.
 - Unsigned scaled, signed unscaled, register-offset, pre-index,
   post-index and literal addressing
 - Integer LDP, STP, LDPSW and non-temporal pair encodings
-- NOP, SVC, BRK
+- NOP, SVC, BRK, DMB, DSB, ISB and user registers for thread state, status and timers
 
 Aliases are handled through their underlying encodings.
 
 ## Missing and intentionally restricted behavior
 
 No AArch32, floating point, SIMD, crypto, CRC, exclusive accesses,
-atomics, barriers, system registers, cache maintenance, general hints,
+atomics, privileged registers, cache maintenance, general hints,
 prefetch operations, MMU, exception vectors, OS services or timing model.
 
 Unsupported and reserved encodings return InvalidOpcode.
