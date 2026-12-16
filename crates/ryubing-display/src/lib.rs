@@ -80,7 +80,6 @@ pub enum Failure {
     UnsupportedFlags,
     UnsupportedListener,
     UnsupportedEvent,
-    UnsupportedHistoryLayout,
     MissingGraphicBytes,
     UnsupportedQueueFeature,
     Surface(surface::Error),
@@ -758,10 +757,19 @@ impl Layer {
                     out.signed(bad_value()?);
                     out.signed(0);
                 } else {
-                    // BufferInfo's unmanaged layout is absent from the
-                    // reference source. Its Rust representation is not a
-                    // wire-format declaration.
-                    return Err(Failure::UnsupportedHistoryLayout);
+                    // SurfaceFlinger/Types/BufferInfo.cs is packed to 28
+                    // bytes. Parcel.WriteUnmanagedSpan adds no length prefix.
+                    let n = (count as usize).min(surface::HISTORY_SIZE);
+                    capacity(output_capacity, 0x18 + 0x1c * n)?;
+                    let history = wire(self.queue.history(n))?;
+                    out.signed(0);
+                    out.word(n as u32);
+                    for record in history {
+                        out.long(record.frame_number);
+                        out.long(record.queue_time as u64);
+                        out.long(record.presentation_time as u64);
+                        out.word(record.state as u32);
+                    }
                 }
             }
 
@@ -1610,8 +1618,61 @@ mod tests {
         let listener = transact(&mut state, 10, &words(&[1, 1, 0]), 36);
         assert_eq!(listener.failure, Some(Failure::UnsupportedListener));
 
-        let unsupported = transact(&mut state, 17, &words(&[8]), 4096);
-        assert_eq!(unsupported.failure, Some(Failure::UnsupportedHistoryLayout));
+        let short = transact(&mut state, 17, &words(&[8]), 247);
+        assert_eq!(short.failure, Some(Failure::OutputTooSmall));
+        let blank = transact(&mut state, 17, &words(&[i32::MAX as u32]), 248);
+        assert_eq!(blank.result, 0);
+        assert_eq!(blank.output.len(), 248);
+        assert_eq!(word_at(&blank.output, 16), 0);
+        assert_eq!(word_at(&blank.output, 20), 8);
+        assert_eq!(&blank.output[24..], &[0; 224]);
+    }
+
+    #[test]
+    fn packed_frame_history_keeps_guest_times_and_late_presentation_separate() {
+        let mut state = ready();
+        transact(&mut state, 10, &words(&[0, 1, 0]), 36);
+        preallocate(&mut state, 0);
+        let mut last = None;
+        for i in 1..=4u64 {
+            let dq = transact(&mut state, 3, &words(&[0, 4, 2, 1, 0]), 72);
+            assert_eq!(word_at(&dq.output, 68), 0);
+            transact(&mut state, 1, &words(&[0]), 396);
+            let args = queue_args(0, 8); // request the frame number in the reply
+            let reply = transact(&mut state, 7, &args, 44);
+            assert_eq!(word_at(&reply.output, 40), 0);
+            assert_eq!(long_at(&reply.output, 32), i);
+            let active = transact(&mut state, 17, &words(&[1]), 52);
+            assert_eq!(active.output.len(), 52);
+            assert_eq!(word_at(&active.output, 0), 36);
+            assert_eq!(long_at(&active.output, 24), i);
+            assert_eq!(long_at(&active.output, 32), 123456);
+            assert_eq!(long_at(&active.output, 40), 0);
+            assert_eq!(word_at(&active.output, 48), 2);
+            let q = state.queue_mut().unwrap();
+            let frame = q.acquire(0).unwrap();
+            q.release(frame.id, Fence::default()).unwrap();
+            if let Some(ticket) = last {
+                q.record_presented(ticket, 600 + i as i64);
+            }
+            last = Some(frame.id);
+        }
+        let full = transact(&mut state, 17, &words(&[3]), 108);
+        assert_eq!(word_at(&full.output, 20), 3);
+        // Follow the original producer's position decrement and index
+        // subtraction. For sequence 4, the second entry refers to frame 2.
+        assert_eq!(long_at(&full.output, 24), 4);
+        assert_eq!(long_at(&full.output, 40), 0);
+        assert_eq!(word_at(&full.output, 48), 3);
+        assert_eq!(long_at(&full.output, 52), 2);
+        assert_eq!(long_at(&full.output, 68), 603);
+        assert_eq!(word_at(&full.output, 76), 3);
+        assert_eq!(&full.output[80..], &[0; 28]);
+        for count in [0, u32::MAX] {
+            let error = transact(&mut state, 17, &words(&[count]), 24);
+            assert_eq!(word_at(&error.output, 16), bad_value().unwrap() as u32);
+            assert_eq!(word_at(&error.output, 20), 0);
+        }
     }
 
     #[test]
