@@ -1,0 +1,12 @@
+[package]
+name = "ryubing-loader"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Bounded Switch container and executable loading for the Ryubing Rust port"
+
+[dependencies]
+thiserror = "2"
+sha2 = "0.10"
+lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
