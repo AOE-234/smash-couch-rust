@@ -463,6 +463,10 @@ name = "ryubing-fifo"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-loader"
 version = "0.1.0"
 dependencies = [

@@ -19,6 +19,11 @@ pub trait Memory {
 
     fn read(&mut self, address: u64, destination: &mut [u8]) -> Result<(), Self::Error>;
 
+    /// A mapped address must have execute permission before the CPU can fetch from it.
+    fn fetch(&mut self, address: u64, destination: &mut [u8]) -> Result<(), Self::Error> {
+        self.read(address, destination)
+    }
+
     fn write(&mut self, address: u64, source: &[u8]) -> Result<(), Self::Error>;
 }
 
@@ -50,14 +55,17 @@ pub(super) fn read<M: Memory + ?Sized>(
         });
     }
 
-    memory
-        .read(address, bytes)
-        .map_err(|error| Outcome::MemoryError {
-            address,
-            access,
-            size,
-            error,
-        })
+    if access == Access::Fetch {
+        memory.fetch(address, bytes)
+    } else {
+        memory.read(address, bytes)
+    }
+    .map_err(|error| Outcome::MemoryError {
+        address,
+        access,
+        size,
+        error,
+    })
 }
 
 fn write<M: Memory + ?Sized>(

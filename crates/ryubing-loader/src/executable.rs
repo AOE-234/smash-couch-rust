@@ -66,6 +66,16 @@ impl Executable {
         } else {
             data
         };
+        if kind == Kind::Nso {
+            let name_len = u32le(data, 0x2c)? as usize;
+            if name_len != 0 {
+                let offset = u32le(data, 0x1c)? as usize;
+                if offset < header {
+                    return Err(Error::Invalid("module name offset"));
+                }
+                span(data, offset, name_len)?;
+            }
+        }
         let flags = match kind {
             Kind::Nro => 0,
             Kind::Nso => u32le(data, 0xc)?,
@@ -188,7 +198,26 @@ impl Executable {
             bytes(data, 0x40)?
         };
         let mod0_offset = if kind == Kind::Nro {
-            Some(u32le(data, 4)?)
+            match u32le(data, 4)? {
+                0 => None,
+                offset => {
+                    let m = span(data, offset as usize, 0x1c)?;
+                    if !offset.is_multiple_of(4) || &m[..4] != b"MOD0" {
+                        return Err(Error::Invalid("module header"));
+                    }
+                    let mapped_end = (data.len() as u64)
+                        .checked_add(bss_size as u64)
+                        .ok_or(LIMIT)?;
+                    for p in (4..0x1c).step_by(4) {
+                        let delta = u32le(m, p)? as i32;
+                        let target = offset as i64 + delta as i64;
+                        if target < 0 || target as u64 > mapped_end {
+                            return Err(Error::Invalid("module reference"));
+                        }
+                    }
+                    Some(offset)
+                }
+            }
         } else {
             None
         };

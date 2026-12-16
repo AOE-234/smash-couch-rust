@@ -61,6 +61,9 @@ impl FileEntry {
     /// HFS stores a digest of a selected region, usually just the file header.
     /// This validates that region only, never the origin of the file.
     pub fn verify_region(&self, stream: &mut (impl Read + Seek)) -> Result<bool> {
+        self.verify_digest(stream, false)
+    }
+    fn verify_digest(&self, stream: &mut (impl Read + Seek), card_root: bool) -> Result<bool> {
         let Some((start, len, expected)) = self.hash else {
             return Ok(false);
         };
@@ -76,7 +79,15 @@ impl FileEntry {
             hash.update(&buf[..n]);
             done += n as u64;
         }
-        if <[u8; 32]>::from(hash.finalize()) != expected {
+        if <[u8; 32]>::from(hash.clone().finalize()) != expected {
+            // A regional card includes its one-byte compatibility type in
+            // the root header digest. Nested HFS0 headers never use it.
+            if card_root {
+                hash.update([1]);
+                if <[u8; 32]>::from(hash.finalize()) == expected {
+                    return Ok(true);
+                }
+            }
             return Err(Error::Integrity("partition header"));
         }
         Ok(true)
@@ -119,12 +130,16 @@ impl Partition {
             size: len - offset,
             hash: Some((0, header_size, crate::bytes(&card, 0x40)?)),
         };
-        root.verify_region(stream)?;
+        if !root.verify_digest(stream, true)? {
+            return Err(Error::Integrity("card directory"));
+        }
         let table = Self::directory(stream, &root, true)?;
         let secure = table
             .get("secure")
             .ok_or(Error::Invalid("secure partition"))?;
-        secure.verify_region(stream)?;
+        if !secure.verify_region(stream)? {
+            return Err(Error::Integrity("secure directory"));
+        }
         Self::directory(stream, secure, true)
     }
     pub fn get(&self, name: &str) -> Option<&FileEntry> {
@@ -151,7 +166,10 @@ impl Partition {
         let names_len = u32le(&header, 8)? as u64;
         let table_len = entry_size * count as u64;
         let data_start = 16 + table_len + names_len;
-        if data_start > MAX_HEADER || data_start > view.size {
+        if data_start > MAX_HEADER
+            || data_start > view.size
+            || (hfs && !matches!(view.hash,Some((0,len,_)) if len>=data_start))
+        {
             return Err(Error::Invalid("directory length"));
         }
         let mut data = reserve((data_start - 16) as usize)?;

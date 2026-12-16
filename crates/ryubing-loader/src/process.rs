@@ -57,7 +57,7 @@ impl ProcessMetadata {
         while pos < svc.len() {
             let c = svc[pos];
             pos += 1;
-            if c == 0 {
+            if c == 0 && svc[pos..].iter().all(|b| *b == 0) {
                 break;
             }
             let n = ((c & 7) + 1) as usize;
@@ -186,6 +186,25 @@ mod tests {
         for i in 0..n.len() {
             assert!(Executable::parse(&n[..i]).is_err())
         }
+    }
+    #[test]
+    fn invalid_optional_metadata() {
+        let mut n = executable();
+        word(&mut n, 0x1c, 0x200);
+        word(&mut n, 0x2c, 1);
+        assert!(Executable::parse(&n).is_err());
+        let mut n = vec![0; 0x80];
+        n[16..20].copy_from_slice(b"NRO0");
+        word(&mut n, 0x18, 0x80);
+        word(&mut n, 0x24, 0x80);
+        assert_eq!(Executable::parse(&n).unwrap().mod0_offset, None);
+        word(&mut n, 4, 0x78);
+        assert!(Executable::parse(&n).is_err());
+        word(&mut n, 4, 0x50);
+        n[0x50..0x54].copy_from_slice(b"MOD0");
+        assert_eq!(Executable::parse(&n).unwrap().mod0_offset, Some(0x50));
+        word(&mut n, 0x54, 0x5000);
+        assert!(Executable::parse(&n).is_err());
     }
     #[test]
     fn bad_nso_hash() {
