@@ -2,6 +2,8 @@
 //! main thread. Closing the window reports a request to the owning program,
 //! which decides when it is safe to finish a session.
 #![cfg(target_os = "macos")]
+mod form;
+pub use form::Form;
 mod refresh;
 pub use objc2::MainThreadMarker;
 pub use objc2::rc::{Retained, autoreleasepool};
@@ -82,6 +84,7 @@ pub struct Desktop {
     target: Retained<Target>,
     height: f64,
     width: f64,
+    shown: RefCell<Option<form::Shown>>,
 }
 
 impl Desktop {
@@ -161,6 +164,7 @@ impl Desktop {
             target,
             height,
             width,
+            shown: RefCell::new(None),
         }
     }
     pub fn show(&self) {
@@ -198,6 +202,7 @@ impl Desktop {
         )
     }
     pub fn attach(&self, view: &NSView) {
+        self.shown.borrow_mut().take();
         self.window.setContentView(Some(view));
     }
     pub fn click(&self) -> Option<isize> {
@@ -221,7 +226,7 @@ impl Desktop {
                 break;
             };
             if e.r#type() == NSEventType::KeyDown
-                && !e.isARepeat()
+                && self.is_front()
                 && e.modifierFlags()
                     .intersection(
                         NSEventModifierFlags::Command
@@ -231,16 +236,23 @@ impl Desktop {
                     .is_empty()
             {
                 let action = match e.keyCode() {
-                    36 | 76 => Some(RETURN),
+                    36 | 76 => Some(self.focused_action().unwrap_or(RETURN)),
                     53 => Some(ESCAPE),
                     _ => None,
                 };
                 if let Some(action) = action {
-                    self.target.ivars().borrow_mut().push_back(action);
+                    // A held Return must not advance through a second screen.
+                    if !e.isARepeat() {
+                        self.target.ivars().borrow_mut().push_back(action);
+                        break;
+                    }
                     continue;
                 }
             }
             self.app.sendEvent(&e);
+            if !self.target.ivars().borrow().is_empty() {
+                break;
+            }
         }
         self.app.updateWindows();
     }
@@ -248,14 +260,16 @@ impl Desktop {
     fn rect(&self, [x, top, w, h]: [f64; 4]) -> NSRect {
         frame([x, self.height - top - h, w, h])
     }
-    pub fn panel(&self, parent: &NSView, rect: [f64; 4], rgb: u32) {
+    fn panel(&self, parent: &NSView, rect: [f64; 4], rgb: u32) -> Retained<NSBox> {
         let p = NSBox::initWithFrame(NSBox::alloc(self.main), self.rect(rect));
         p.setBoxType(NSBoxType::Custom);
         p.setTitlePosition(NSTitlePosition::NoTitle);
         p.setBorderWidth(0.);
         p.setCornerRadius(13.);
         p.setFillColor(&color(rgb));
+        p.setAccessibilityElement(false);
         parent.addSubview(&p);
+        p
     }
     pub fn label(
         &self,
@@ -265,13 +279,14 @@ impl Desktop {
         size: f64,
         weight: f64,
         rgb: u32,
-    ) {
+    ) -> Retained<NSTextField> {
         let t = NSTextField::wrappingLabelWithString(&text(s), self.main);
         t.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
         t.setTextColor(Some(&color(rgb)));
         t.setFrame(self.rect(rect));
         t.setSelectable(false);
         parent.addSubview(&t);
+        t
     }
     pub fn button(
         &self,

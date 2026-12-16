@@ -10,7 +10,7 @@ description = "A shared AppKit window and event loop for the Rust lobby and play
 objc2 = "0.6.5"
 objc2-foundation = {version="0.3.2", default-features=false, features=["std","NSObject","NSString","NSGeometry","NSDate","NSRunLoop","NSArray","NSURL"]}
 objc2-app-kit = {version="0.3.2", default-features=false, features=[
-    "std","NSApplication","NSResponder","NSWindow","NSPanel","NSView","NSControl","NSButton",
+    "std","NSAccessibilityProtocols","NSApplication","NSResponder","NSWindow","NSPanel","NSView","NSControl","NSButton",
     "NSCell","NSButtonCell","NSBox","NSColor","NSAppearance","NSEvent","NSAlert","NSFont",
     "NSGraphics","NSRunningApplication","NSWorkspace","NSMenu","NSMenuItem","NSSavePanel",
     "NSOpenPanel","NSTextField","NSImage","NSScreen","NSFontDescriptor","objc2-quartz-core",
