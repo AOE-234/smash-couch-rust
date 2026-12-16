@@ -613,7 +613,7 @@ fn invalid_encodings_leave_cpu_unchanged() {
         0x52c0_0000, // MOVZ W with invalid halfword.
         0x1380_8000, // EXTR W with shift >= 32.
         0x0b20_1400, // Extended ADD shift greater than four.
-        0x1ac0_4000, // Unsupported CRC operation.
+        0x9ac0_4000, // Reserved CRC32B encoding with the 64-bit size flag.
         0xd503_30ff, // Reserved barrier operation.
     ];
 
@@ -778,4 +778,42 @@ fn real_shift_encodings_preserve_sticky_saturation_across_dispatch() {
     assert_eq!(cpu.vectors.v[2], 0x12);
     assert_eq!(cpu.vectors.v[4], 4);
     assert_eq!(cpu.fpsr, 0x0800_0010);
+}
+
+#[test]
+fn checksums_and_vector_rounds_use_their_intended_registers() {
+    let mut ram = Ram::new();
+    // Assembled independently for arm64. CRC32B W2,W0,W1, CRC32CX
+    // W3,W0,X1, AESE V6.16B,V7.16B and SHA1H S10,S11.
+    for (i, op) in [0x1ac14002, 0x9ac15c03, 0x4e2848e6, 0x5e28096a]
+        .into_iter()
+        .enumerate()
+    {
+        ram.instruction(i * 4, op);
+    }
+    let mut cpu = Cpu::new();
+    cpu.x[1] = 1;
+    cpu.vectors.v[6] = 0x123456;
+    cpu.vectors.v[7] = 0x123456;
+    cpu.vectors.v[10] = u128::MAX;
+    cpu.vectors.v[11] = 1;
+    for _ in 0..4 {
+        assert!(matches!(cpu.step(&mut ram), Outcome::Continue));
+    }
+    assert_eq!(cpu.x[2], 0x7707_3096);
+    assert_eq!(cpu.x[3], 0x493c_7d27);
+    assert_eq!(cpu.vectors.v[6].to_le_bytes(), [0x63; 16]);
+    assert_eq!(cpu.vectors.v[10], 0x4000_0000);
+}
+
+#[test]
+fn crc32b_reads_the_source_before_it_updates_the_same_register() {
+    let mut cpu = Cpu::new();
+    // CRC32B W0,W0,W0. A nonzero upper byte of the accumulator remains
+    // after the low accumulator byte cancels the input byte.
+    cpu.x[0] = 0x1122_3344_ddee_ff99;
+    let mut ram = Ram::new();
+    ram.instruction(0, 0x1ac0_4000);
+    assert!(matches!(cpu.step(&mut ram), Outcome::Continue));
+    assert_eq!(cpu.x[0], 0x00dd_eeff);
 }

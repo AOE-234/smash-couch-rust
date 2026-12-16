@@ -280,6 +280,7 @@ impl Cpu {
         }
 
         if self.alu(op)
+            || ryubing_cpu_hash::execute(op, &mut self.x, &mut self.vectors.v)
             || ryubing_cpu_vector::execute(op, &mut self.x, &mut self.vectors.v)
             || ryubing_cpu_packed::execute(op, &mut self.vectors.v)
             || ryubing_cpu_saturate::execute(op, &mut self.vectors.v, &mut self.fpsr)

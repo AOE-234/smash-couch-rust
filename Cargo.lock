@@ -677,6 +677,7 @@ version = "0.1.0"
 dependencies = [
  "ryubing-cpu-convert",
  "ryubing-cpu-float",
+ "ryubing-cpu-hash",
  "ryubing-cpu-packed",
  "ryubing-cpu-saturate",
  "ryubing-cpu-transfers",
@@ -689,6 +690,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ryubing-cpu-float"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-cpu-hash"
 version = "0.1.0"
 
 [[package]]
