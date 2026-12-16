@@ -669,6 +669,15 @@ name = "ryubing-audio-packet"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-audio-renderer"
+version = "0.1.0"
+dependencies = [
+ "ryubing-audio",
+ "ryubing-audio-config",
+ "ryubing-audio-packet",
+]
+
+[[package]]
 name = "ryubing-clock"
 version = "0.1.0"
 

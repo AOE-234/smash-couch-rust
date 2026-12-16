@@ -1,0 +1,12 @@
+[package]
+name = "ryubing-audio-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Render a bounded automatic Ryubing sound session into stereo PCM."
+
+[dependencies]
+ryubing-audio = { path = "../ryubing-audio" }
+ryubing-audio-config = { path = "../ryubing-audio-config" }
+ryubing-audio-packet = { path = "../ryubing-audio-packet" }
