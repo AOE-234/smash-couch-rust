@@ -59,7 +59,9 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(LocalUser(user::Service::Account)), 50 | 100 | 140 | 160)
         | (Some(Manager), 0)
         | (Some(Display(vi::Service::ApplicationDisplay)), 2020) => pid && copies.is_empty(),
-        (Some(Hid), 0 | 100..=104 | 109) => copies.is_empty(),
+        (Some(Hid), 0 | 100..=104 | 106 | 109 | 120..=124 | 128 | 129 | 131 | 132) => {
+            copies.is_empty()
+        }
         _ => handles.is_none(),
     };
     if !valid {
@@ -121,8 +123,10 @@ impl Services {
             }
             (Some(Clock(s)), _) => time::inline_size(s, cmd).ok_or(Error::Service("clock", cmd))?,
             (Some(Manager), 0 | 1) => 8,
-            (Some(Hid), 100 | 109) => 16,
-            (Some(Hid), 0 | 101..=104) => 8,
+            (Some(Hid), 108) => 4,
+            (Some(Hid), 0 | 101..=104 | 121 | 129) => 8,
+            (Some(Hid), 100 | 109 | 120 | 122 | 124 | 128 | 131 | 132) => 16,
+            (Some(Hid), 106 | 123) => 24,
             (Some(HidResource), 0) => 0,
             (Some(FileSystem), 1) => 8,
             (Some(FileSystem), 51) => 72,
@@ -169,6 +173,7 @@ impl Services {
             | (Some(Display(vi::Service::Root)), 0)
             | (Some(Display(vi::Service::ApplicationDisplay)), 100 | 103) => Some(false),
             (Some(HidResource), 0)
+            | (Some(Hid), 106)
             | (Some(AudioRenderer(_)), 7)
             | (Some(AudioDevice(_)), 4 | 11 | 12)
             | (Some(Audio(_)), 4)
@@ -267,6 +272,8 @@ impl Services {
             (None, _) => 0,
             (Some(Service::Manager | Service::HidResource), _) => 0,
             (Some(Service::Hid), 101) => 4,
+            (Some(Service::Hid), 108 | 121 | 129) => 8,
+            (Some(Service::Hid), 131) => 4,
             (Some(Service::Hid), _) => 0,
             (Some(Service::LocalUser(user::Service::Profile)), 0 | 1) => user::PROFILE_BASE_SIZE,
             (Some(Service::Clock(_)), _) => 32,

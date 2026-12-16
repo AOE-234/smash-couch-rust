@@ -350,27 +350,12 @@ impl Process {
         self.threads.get(index).map(|t| &t.cpu)
     }
     pub fn wants_controllers(&self) -> bool {
-        self.services.active && !self.services.mappings.is_empty()
+        self.services.active
+            && (!self.services.mappings.is_empty() || self.services.has_controller_listener())
     }
     pub fn set_input(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() != HID_SIZE {
-            return Err(Fault::Range.into());
-        }
-        for (index, (fresh, old)) in bytes
-            .as_chunks::<{ PAGE as usize }>()
-            .0
-            .iter()
-            .zip(self.services.hid.as_chunks_mut::<{ PAGE as usize }>().0)
-            .enumerate()
-        {
-            if fresh == old {
-                continue;
-            }
-            let offset = index * PAGE as usize;
-            for &addr in &self.services.mappings {
-                self.memory.update_shared_page(addr, offset, fresh)?;
-            }
-            old.copy_from_slice(fresh);
+        if self.services.update_hid(bytes, &mut self.memory)? {
+            self.poll_waits();
         }
         Ok(())
     }

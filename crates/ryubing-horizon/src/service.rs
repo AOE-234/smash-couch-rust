@@ -1,6 +1,7 @@
 //! Process-local HLE transport. Guest names are matched exactly, never used
 //! as host file names, network destinations, or operating system handles.
 mod application;
+mod controllers;
 mod renderer;
 mod saves;
 mod sound;
@@ -93,6 +94,7 @@ impl Domain {
 
 pub(super) struct Services {
     pub hid: Vec<u8>,
+    npads: controllers::Npads,
     pub clock: time::State,
     pub time_pages: Vec<u64>,
     pub account: user::State,
@@ -203,6 +205,7 @@ impl Services {
     pub fn new() -> Self {
         Self {
             hid: vec![0; HID_SIZE],
+            npads: Default::default(),
             clock: time::State::new(0, *b"Smash Couch time"),
             time_pages: vec![],
             account: user::State::default(),
@@ -354,48 +357,7 @@ impl Services {
                     child,
                 }
             }
-            Service::Hid => match cmd {
-                0 => Answer::child(Service::HidResource),
-                100 => {
-                    let style = call.scalar()?;
-                    if style & !ryubing_hid::IMPLEMENTED_STYLE_MASK != 0 {
-                        // Services/Hid/ResultCode.cs, InvalidNpadDeviceType.
-                        Answer {
-                            code: (122 << 9) | 202,
-                            ..Answer::default()
-                        }
-                    } else {
-                        self.style = style;
-                        Answer::default()
-                    }
-                }
-                101 => Answer::value(self.style.to_le_bytes()),
-                102 => {
-                    let data = call.input(0, 40)?.ok_or(Error::Ipc)?;
-                    if !data.len().is_multiple_of(4) {
-                        return Err(Error::Ipc);
-                    }
-                    let mut ids = Vec::new();
-                    for item in data.as_chunks::<4>().0 {
-                        let v = u32::from_le_bytes(*item);
-                        if !matches!(v, 0..=7 | 0x10 | 0x20) {
-                            return Err(Error::Ipc);
-                        }
-                        ids.push(v);
-                    }
-                    self.ids = ids;
-                    Answer::default()
-                }
-                103 | 109 => {
-                    self.active = true;
-                    Answer::default()
-                }
-                104 => {
-                    self.active = false;
-                    Answer::default()
-                }
-                _ => return Err(Error::Service("controller", cmd)),
-            },
+            Service::Hid => self.controller(call)?,
             Service::HidResource if cmd == 0 => Answer {
                 child: Some(Object::HidMemory),
                 ..Default::default()
