@@ -782,6 +782,7 @@ version = "0.1.0"
 name = "ryubing-horizon"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "ryubing-accounts",
  "ryubing-applet",
  "ryubing-arbiter",

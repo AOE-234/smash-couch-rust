@@ -1,8 +1,8 @@
 //! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
 //! Only a bounded subset is implemented. Unsupported calls stop the process.
 use crate::{
-    ALIAS_REGION, ALIAS_REGION_SIZE, COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, Object, Process,
-    Result, STACK_REGION, STACK_REGION_SIZE, STACK_TOP, Thread,
+    ALIAS_REGION, ALIAS_REGION_SIZE, COUNTER_HZ, EXCEPTION_CONTEXT, Error, HEAP, HEAP_SIZE, Life,
+    MEMORY_BUDGET, Object, Process, Result, STACK_REGION, STACK_REGION_SIZE, STACK_TOP, Thread,
     handles::{CURRENT_PROCESS, CURRENT_THREAD},
     memory::{Fault, LIMIT, PAGE, PERMISSION_LOCKED, Permissions, State, UNCACHED},
     service::Service,
@@ -28,6 +28,7 @@ const CANCELLED: u64 = kernel(118);
 const INVALID_ENUM: u64 = kernel(120);
 const NOT_FOUND: u64 = kernel(121);
 const INVALID_STATE: u64 = kernel(125);
+const OVER_LIMIT: u64 = kernel(132);
 
 fn memory_result(result: std::result::Result<(), Fault>) -> u64 {
     match result {
@@ -281,6 +282,96 @@ impl Process {
         }
     }
 
+    fn physical_pages(&mut self, address: u64, size: u64, release: bool) -> u64 {
+        if !address.is_multiple_of(PAGE) {
+            return INVALID_ADDRESS;
+        }
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return INVALID_SIZE;
+        }
+        let Some(end) = address.checked_add(size) else {
+            return INVALID_MEM_RANGE;
+        };
+        if self.system_resource == 0 {
+            return INVALID_STATE;
+        }
+        if address < ALIAS_REGION || end > ALIAS_REGION + ALIAS_REGION_SIZE {
+            return INVALID_MEM_RANGE;
+        }
+        if release
+            && (self.overlaps_transfer(address, size) || self.services.video.pins(address, size))
+        {
+            return INVALID_MEMORY;
+        }
+        let budget = if release {
+            self.physical_memory
+        } else {
+            MEMORY_BUDGET - self.committed()
+        };
+        match self.memory.physical(address, size, release, budget) {
+            Ok(n) => {
+                if release {
+                    self.physical_memory -= n;
+                } else {
+                    self.physical_memory += n;
+                }
+                0
+            }
+            Err(Fault::Budget) if !release => OVER_LIMIT,
+            Err(e) => memory_result(Err(e)),
+        }
+    }
+
+    /// Syscall.GetInfo and KProcess.GetMemoryUsage. Keep the four
+    /// per-process words stable across requests and out of public logs.
+    fn process_info(&self, kind: u32, handle: u32, sub_id: u64) -> std::result::Result<u64, u64> {
+        if matches!(kind, 8 | 11) {
+            if handle != 0 {
+                return Err(INVALID_HANDLE);
+            }
+            if kind == 8 && sub_id == 0 {
+                return Ok(0);
+            }
+            if kind == 11 && sub_id < 4 {
+                return Ok(self.entropy[sub_id as usize]);
+            }
+            return Err(INVALID_COMBINATION);
+        }
+        if !matches!(kind,0..=7|12..=18|20..=24|28) {
+            return Err(INVALID_ENUM);
+        }
+        if sub_id != 0 {
+            return Err(INVALID_COMBINATION);
+        }
+        if handle != CURRENT_PROCESS {
+            return Err(INVALID_HANDLE);
+        }
+        Ok(match kind {
+            0 => 0xf,
+            1 => u64::MAX,
+            2 => ALIAS_REGION,
+            3 => ALIAS_REGION_SIZE,
+            4 => HEAP,
+            5 => HEAP_SIZE,
+            6 => MEMORY_BUDGET,
+            7 => self.committed(),
+            12 => 0x800_0000,
+            13 => LIMIT - 0x800_0000,
+            14 => STACK_REGION,
+            15 => STACK_REGION_SIZE,
+            16 => self.system_resource,
+            17 => self.memory.metadata_bytes().min(self.system_resource),
+            18 => self.title_id,
+            20 => EXCEPTION_CONTEXT,
+            21 => MEMORY_BUDGET - self.system_resource,
+            22 => self.committed() - self.system_resource,
+            23 => 1,
+            24 => self.available_threads() as u64,
+            28 => 0,
+            _ => return Err(INVALID_ENUM),
+        })
+    }
+
     pub(super) fn supervise(&mut self, i: usize, svc: u16) -> Result<()> {
         let x = self.threads[i].cpu.x;
         let mut value = 0;
@@ -294,10 +385,12 @@ impl Process {
                         || self.services.video.pins(HEAP + x[1], self.heap_size - x[1]))
                 {
                     INVALID_MEMORY
-                } else if x[1] > HEAP_SIZE
-                    || self.memory.resize_heap(HEAP, self.heap_size, x[1]).is_err()
-                {
+                } else if x[1] > HEAP_SIZE {
                     OUT_OF_MEMORY
+                } else if x[1].saturating_sub(self.heap_size) > MEMORY_BUDGET - self.committed() {
+                    OVER_LIMIT
+                } else if let Err(e) = self.memory.resize_heap(HEAP, self.heap_size, x[1]) {
+                    memory_result(Err(e))
                 } else {
                     self.heap_size = x[1];
                     value = HEAP;
@@ -541,34 +634,14 @@ impl Process {
                     0
                 }
             }
-            0x29 => {
-                let info = match x[1] as u32 {
-                    0 => Some(0xf),
-                    1 => Some(0xffff_ffff_ffff_ffff),
-                    2 => Some(ALIAS_REGION),
-                    3 => Some(ALIAS_REGION_SIZE),
-                    4 => Some(HEAP),
-                    5 => Some(HEAP_SIZE),
-                    6 => Some(512 * 1024 * 1024),
-                    7 => Some(self.memory.allocated()),
-                    8 => Some(0),
-                    12 => Some(0x800_0000),
-                    13 => Some(LIMIT - 0x800_0000),
-                    14 => Some(STACK_REGION),
-                    15 => Some(STACK_REGION_SIZE),
-                    18 => Some(self.title_id),
-                    23 => Some(1),
-                    24 => Some(self.available_threads() as u64),
-                    _ => None,
-                };
-                match info {
-                    Some(v) => {
-                        value = v;
-                        0
-                    }
-                    None => INVALID_ENUM,
+            0x29 => match self.process_info(x[1] as u32, x[2] as u32, x[3]) {
+                Ok(info) => {
+                    value = info;
+                    0
                 }
-            }
+                Err(code) => code,
+            },
+            0x2c | 0x2d => self.physical_pages(x[0], x[1], svc == 0x2d),
             0x45 => {
                 let flag = Rc::new(Cell::new(false));
                 match self.objects.insert(Object::Event {
@@ -606,5 +679,92 @@ impl Process {
             cpu.x[2] = second
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_process() -> Process {
+        crate::scheduling::load(&[0xd400_00e1])
+    }
+    #[test]
+    fn limits_are_charged_before_a_physical_page_is_written() {
+        let mut p = test_process();
+        let at = ALIAS_REGION;
+        assert_eq!(p.physical_pages(at, PAGE, false), INVALID_STATE);
+        p.system_resource = 2 * PAGE;
+        assert_eq!(p.physical_pages(at - 1, PAGE, false), INVALID_ADDRESS);
+        assert_eq!(p.physical_pages(at, 0, false), INVALID_SIZE);
+        assert_eq!(p.physical_pages(at - PAGE, PAGE, false), INVALID_MEM_RANGE);
+        assert_eq!(
+            p.physical_pages(at + ALIAS_REGION_SIZE - PAGE, 2 * PAGE, false),
+            INVALID_MEM_RANGE
+        );
+        let before = p.committed();
+        let allocated = p.memory.allocated();
+        p.threads[0].cpu.x[..2].copy_from_slice(&[at, 2 * PAGE]);
+        p.supervise(0, 0x2c).unwrap();
+        assert_eq!(p.threads[0].cpu.x[0], 0);
+        assert_eq!(p.physical_pages(at + PAGE, 2 * PAGE, false), 0);
+        assert_eq!(p.memory.allocated(), allocated);
+        assert_eq!(p.committed(), before + 3 * PAGE);
+        assert_eq!(p.process_info(7, CURRENT_PROCESS, 0), Ok(before + 3 * PAGE));
+        assert_eq!(p.process_info(22, CURRENT_PROCESS, 0), Ok(before + PAGE));
+        assert_eq!(p.physical_pages(at, MEMORY_BUDGET, false), OVER_LIMIT);
+        assert_eq!(p.committed(), before + 3 * PAGE);
+        p.threads[0].cpu.x[..2].copy_from_slice(&[at, 3 * PAGE]);
+        p.supervise(0, 0x2d).unwrap();
+        assert_eq!(p.threads[0].cpu.x[0], 0);
+        assert_eq!(p.committed(), before);
+        p.threads[0].cpu.x[1] = MEMORY_BUDGET;
+        p.supervise(0, 1).unwrap();
+        assert_eq!(p.threads[0].cpu.x[0], OVER_LIMIT);
+        assert_eq!(p.heap_size, 0);
+    }
+    #[test]
+    fn context_and_per_process_info_obey_handle_and_selector_rules() {
+        let p = test_process();
+        assert_eq!(p.process_info(0, 0, 0), Err(INVALID_HANDLE));
+        assert_eq!(
+            p.process_info(14, CURRENT_PROCESS, 1),
+            Err(INVALID_COMBINATION)
+        );
+        assert_eq!(p.process_info(0xf1, CURRENT_PROCESS, 0), Err(INVALID_ENUM));
+        assert_eq!(p.process_info(11, 0, 4), Err(INVALID_COMBINATION));
+        assert_eq!(p.process_info(8, CURRENT_PROCESS, 0), Err(INVALID_HANDLE));
+        assert_eq!(p.process_info(11, CURRENT_PROCESS, 0), Err(INVALID_HANDLE));
+        for i in 0..4 {
+            let Ok(word) = p.process_info(11, 0, i) else {
+                panic!("missing process word")
+            };
+            assert!(p.process_info(11, 0, i) == Ok(word));
+        }
+        let address = p.process_info(20, CURRENT_PROCESS, 0).unwrap();
+        assert_eq!(p.memory.query(address).state, State::ThreadLocal);
+        assert_ne!(address, p.cpu(0).unwrap().tpidrro_el0);
+    }
+    #[test]
+    fn wrong_permissions_and_invalid_stack_requests_report_kernel_results() {
+        let mut p = test_process();
+        assert_eq!(p.change_pages(HEAP, 0, 0, None), INVALID_SIZE);
+        assert_eq!(p.change_pages(HEAP + 1, PAGE, 0, None), INVALID_ADDRESS);
+        assert_eq!(p.change_pages(HEAP, PAGE, 4, None), PERMISSION);
+        assert_eq!(p.change_pages(HEAP, PAGE, 8, Some(1)), INVALID_COMBINATION);
+        assert_eq!(p.change_pages(HEAP, PAGE, 16, Some(0)), INVALID_COMBINATION);
+        assert_eq!(p.stack_pages(HEAP, HEAP, PAGE, false), INVALID_MEM_RANGE);
+        assert_eq!(
+            p.stack_pages(STACK_REGION + 1, HEAP, PAGE, false),
+            INVALID_ADDRESS
+        );
+        assert_eq!(p.stack_pages(STACK_REGION, HEAP, 1, false), INVALID_SIZE);
+        assert_eq!(
+            p.stack_pages(STACK_REGION, LIMIT, PAGE, false),
+            INVALID_MEMORY
+        );
+        assert_eq!(
+            p.stack_pages(STACK_REGION, HEAP, PAGE, false),
+            INVALID_MEMORY
+        );
     }
 }

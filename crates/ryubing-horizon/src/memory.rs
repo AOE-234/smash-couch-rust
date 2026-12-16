@@ -77,6 +77,8 @@ pub enum Fault {
     Permission,
     #[error("The program used more memory than this preview supports.")]
     Capacity,
+    #[error("The program requested more memory than it has available.")]
+    Budget,
     #[error("The requested memory is unavailable.")]
     Unmapped,
 }
@@ -484,6 +486,84 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Match the guest's memory block accounting (64-byte records,
+    /// including gaps). This is distinct from the host's sparse page count.
+    pub(super) fn metadata_bytes(&self) -> u64 {
+        let mut cursor = 0;
+        let mut records = 0;
+        for b in self.blocks.values() {
+            records += 1 + u64::from(b.start > cursor);
+            cursor = b.end();
+        }
+        records += u64::from(cursor < LIMIT);
+        (records * 0x40).div_ceil(PAGE) * PAGE
+    }
+
+    /// MapPhysicalMemory covers only holes in the alias region. Existing
+    /// pages keep all data, attributes and permissions. Plan the complete
+    /// interval before adding blocks or releasing a single byte.
+    pub(super) fn physical(
+        &mut self,
+        start: u64,
+        size: u64,
+        release: bool,
+        budget: u64,
+    ) -> Result<u64> {
+        let end = Self::range(start, size)?;
+        let mut change = Vec::new();
+        let mut total = 0;
+        let mut cursor = start;
+        let mut count = self.blocks.len();
+        while cursor < end {
+            let b = self.query(cursor);
+            let next = end.min(b.end());
+            if release && b.state != State::Unmapped {
+                if b.state != State::Heap || b.attributes != 0 {
+                    return Err(Fault::Permission);
+                }
+                total += next - cursor;
+                count = count - 1 + usize::from(cursor > b.start) + usize::from(next < b.end());
+                change.push((b, cursor, next - cursor));
+            } else if !release && b.state == State::Unmapped {
+                total += next - cursor;
+                count += 1;
+                change.push((b, cursor, next - cursor));
+            }
+            cursor = next;
+        }
+        if total > budget {
+            return Err(Fault::Budget);
+        }
+        if total == 0 {
+            return Ok(0);
+        }
+        if count > MAX_BLOCKS {
+            return Err(Fault::Capacity);
+        }
+        for (b, at, n) in change {
+            if release {
+                self.replace(b, at, n, None);
+            } else {
+                self.blocks.insert(
+                    at,
+                    Block {
+                        start: at,
+                        size: n,
+                        state: State::Heap,
+                        permissions: Permissions::ReadWrite,
+                        attributes: 0,
+                        return_to: None,
+                    },
+                );
+            }
+        }
+        if release {
+            self.pages.retain(|addr, _| !(start..end).contains(addr));
+        }
+        self.coalesce();
+        Ok(total)
+    }
+
     fn coalesce(&mut self) {
         let mut merged = BTreeMap::<u64, Block>::new();
         for b in self.blocks.values() {
@@ -784,6 +864,58 @@ mod tests {
         m.give_back(5 * PAGE, PAGE, PAGE).unwrap();
         assert_eq!(m.query(PAGE).state, State::CodeMutable);
         assert_eq!(m.bytes::<1>(PAGE).unwrap(), [81]);
+    }
+
+    #[test]
+    fn physical_mapping_only_fills_holes_and_releasing_subranges_discards_their_bytes() {
+        let mut m = AddressSpace::new();
+        let at = super::super::ALIAS_REGION;
+        assert_eq!(m.physical(at + PAGE, PAGE, false, PAGE), Ok(PAGE));
+        m.write(at + PAGE, &[31]).unwrap();
+        m.protect(at + PAGE, PAGE, Permissions::Read).unwrap();
+        assert_eq!(m.physical(at, 3 * PAGE, false, PAGE), Err(Fault::Budget));
+        assert_eq!(m.query(at).state, State::Unmapped);
+        assert_eq!(m.physical(at, 3 * PAGE, false, 2 * PAGE), Ok(2 * PAGE));
+        assert_eq!(m.physical(at, 3 * PAGE, false, 0), Ok(0));
+        assert_eq!(m.read(at + PAGE, &mut [0; 1]), Ok(()));
+        assert_eq!(m.bytes::<1>(at + PAGE).unwrap(), [31]);
+        assert!(m.write(at + PAGE, &[2]).is_err());
+        assert_eq!(m.allocated(), PAGE);
+        m.write(at, &[8]).unwrap();
+        m.write(at + 2 * PAGE, &[9]).unwrap();
+        assert_eq!(m.physical(at + PAGE, PAGE, true, 3 * PAGE), Ok(PAGE));
+        assert!(m.bytes::<1>(at + PAGE).is_err());
+        assert_eq!(m.bytes::<1>(at).unwrap(), [8]);
+        assert_eq!(m.bytes::<1>(at + 2 * PAGE).unwrap(), [9]);
+        assert_eq!(m.physical(at, 3 * PAGE, false, PAGE), Ok(PAGE));
+        assert_eq!(m.bytes::<1>(at + PAGE).unwrap(), [0]);
+        assert_eq!(m.physical(at, 4 * PAGE, true, 3 * PAGE), Ok(3 * PAGE));
+        assert_eq!(m.physical(at, 4 * PAGE, true, 0), Ok(0));
+        assert_eq!(m.allocated(), 0);
+    }
+    #[test]
+    fn a_failed_release_preserves_the_entire_mapping() {
+        let mut m = AddressSpace::new();
+        let at = super::super::ALIAS_REGION;
+        m.map(at + 3 * PAGE, PAGE, State::Shared, Permissions::Read)
+            .unwrap();
+        assert_eq!(m.physical(at, 4 * PAGE, false, 3 * PAGE).unwrap(), 3 * PAGE);
+        m.write(at, &[45]).unwrap();
+        assert_eq!(
+            m.physical(at, 4 * PAGE, true, 4 * PAGE),
+            Err(Fault::Permission)
+        );
+        assert_eq!(m.bytes::<1>(at).unwrap(), [45]);
+        m.set_attributes(at + 2 * PAGE, PAGE, UNCACHED, UNCACHED)
+            .unwrap();
+        assert_eq!(
+            m.physical(at, 3 * PAGE, true, 3 * PAGE),
+            Err(Fault::Permission)
+        );
+        assert_eq!(m.bytes::<1>(at).unwrap(), [45]);
+        assert_eq!(m.query(at + PAGE).permissions, Permissions::ReadWrite);
+        assert_eq!(m.query(at + 3 * PAGE).state, State::Shared);
+        assert_eq!(m.metadata_bytes(), PAGE);
     }
 
     #[test]

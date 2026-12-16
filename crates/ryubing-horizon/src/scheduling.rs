@@ -49,8 +49,15 @@ fn dead_slots_do_not_retarget_live_handles_or_pending_waits() {
     assert!(matches!(p.objects.get(h3), Some(Object::Thread(3))));
     assert_eq!(p.available_threads(), MAX_THREADS - 4);
     p.threads[0].waits.clear();
-    p.threads[0].cpu.x[1] = 24;
+    // InfoType.FreeThreadCount expects a process handle in W2. A null
+    // handle must not expose a count, even when there is only one process.
+    p.threads[0].cpu.x[1..4].copy_from_slice(&[24, 0, 0]);
     p.supervise(0, 0x29).unwrap();
+    assert_eq!(p.threads[0].cpu.x[0], (114 << 9) | 1);
+    assert_eq!(p.threads[0].cpu.x[1], 0);
+    p.threads[0].cpu.x[1..4].copy_from_slice(&[24, u64::from(handles::CURRENT_PROCESS), 0]);
+    p.supervise(0, 0x29).unwrap();
+    assert_eq!(p.threads[0].cpu.x[0], 0);
     assert_eq!(p.threads[0].cpu.x[1], (MAX_THREADS - 3) as u64);
     for _ in 0..MAX_THREADS + 2 {
         let handle = fresh(&mut p);

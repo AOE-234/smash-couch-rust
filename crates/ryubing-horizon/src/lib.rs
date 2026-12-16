@@ -36,6 +36,8 @@ const STACK_REGION: u64 = STACK_TOP - STACK_REGION_SIZE;
 const ALIAS_REGION: u64 = 0x20_0000_0000;
 const ALIAS_REGION_SIZE: u64 = 0x10_0000_0000;
 const MAX_THREADS: usize = 64;
+const EXCEPTION_CONTEXT: u64 = TLS + PAGE * MAX_THREADS as u64;
+const MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 const PROCESS_ID: u64 = 0x51;
 const QUANTUM: u64 = 4096;
 
@@ -98,6 +100,10 @@ pub struct Process {
     services: Services,
     arbiter: ryubing_arbiter::Arbiter,
     heap_size: u64,
+    initial_memory: u64,
+    system_resource: u64,
+    physical_memory: u64,
+    entropy: [u64; 4],
     title_id: u64,
     counter: u64,
     next: usize,
@@ -119,6 +125,7 @@ impl Process {
         let mut core = 0;
         let mut title_id = image.assets.control.as_ref().map_or(0, |c| c.program_id);
         let mut stack_size = 0x10_0000u64;
+        let mut system_resource = 0;
         if let Some(meta) = image.metadata {
             if !meta.is_64_bit() {
                 return Err(Error::Architecture);
@@ -127,6 +134,7 @@ impl Process {
             priority = meta.priority;
             core = meta.default_core;
             stack_size = meta.stack_size as u64;
+            system_resource = u64::from(meta.system_resource_size) / PAGE * PAGE;
         }
         for (_, module) in image.modules {
             if let Some(k) = module.kip.as_ref() {
@@ -202,8 +210,28 @@ impl Process {
             State::Stack,
             Permissions::ReadWrite,
         )?;
+        // The loader's code span includes any gaps between program
+        // sections. Memory promised to the guest counts even when the
+        // sparse address space has not yet materialized a backing page.
+        let initial_memory = base - CODE + stack_size;
+        if initial_memory + system_resource > MEMORY_BUDGET {
+            return Err(Error::Resource);
+        }
+        memory.map(
+            EXCEPTION_CONTEXT,
+            PAGE,
+            State::ThreadLocal,
+            Permissions::ReadWrite,
+        )?;
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| Error::Resource)?;
+        let entropy = std::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]));
         let mut this = Self {
             memory,
+            initial_memory,
+            system_resource,
+            physical_memory: 0,
+            entropy,
             threads: vec![],
             objects: Handles::new(1024).ok_or(Error::Resource)?,
             services: Services::new(),
@@ -344,6 +372,9 @@ impl Process {
             old.copy_from_slice(fresh);
         }
         Ok(())
+    }
+    fn committed(&self) -> u64 {
+        self.initial_memory + self.system_resource + self.heap_size + self.physical_memory
     }
     pub fn title_id(&self) -> u64 {
         self.title_id

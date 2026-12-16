@@ -253,3 +253,19 @@ fn a_damaged_executable_never_enters_the_scheduler() {
     let stream = Cursor::new(pfs(&[("tiny.nca", &bytes)]));
     assert!(ProcessImage::game(stream, &[]).is_err());
 }
+
+#[test]
+fn npdm_system_resources_are_read_from_the_header_before_loading() {
+    let mut doc = metadata();
+    word(&mut doc, 0x14, 0x2000);
+    let meta = ryubing_loader::ProcessMetadata::parse(&doc).unwrap();
+    assert_eq!(meta.system_resource_size, 0x2000);
+    assert_eq!(meta.stack_size, 4096);
+    let mut image = ProcessImage::standalone(&executable()).unwrap();
+    word(&mut doc, 0x14, 0x4000_0000);
+    image.metadata = Some(ryubing_loader::ProcessMetadata::parse(&doc).unwrap());
+    assert!(matches!(
+        Process::load(image),
+        Err(ryubing_horizon::Error::Resource)
+    ));
+}

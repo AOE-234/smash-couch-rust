@@ -24,6 +24,8 @@ pub struct ProcessMetadata {
     pub flags: u8,
     pub version: u32,
     pub stack_size: u32,
+    /// NPDM META system resource bytes, before granularity is applied.
+    pub system_resource_size: u32,
     pub capabilities: Vec<u32>,
     pub services: BTreeMap<String, bool>,
     pub filesystem_permissions: u64,
@@ -84,6 +86,7 @@ impl ProcessMetadata {
             priority: header[14],
             default_core: header[15],
             flags: header[12],
+            system_resource_size: u32le(file, 0x14)?,
             version: u32le(file, 0x18)?,
             stack_size,
             capabilities,
