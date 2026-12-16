@@ -2,6 +2,7 @@
 //! Keep its offscreen command queue separate from the window's presentation
 //! link. Only the checked Maxwell translator supplies shader text.
 use super::*;
+use ryubing_draw::render::viewport::Cull;
 use ryubing_draw::render::{
     self, Backend, Pass,
     blend::{Equations, Factor, Op},
@@ -269,14 +270,36 @@ impl Raster {
             let [r, g, b, a] = job.blend().constant();
             encoder.setBlendColorRed_green_blue_alpha(r, g, b, a);
         }
+        let viewport = job.viewport();
+        let [origin_x, origin_y, w_px, h_px, near, far] = viewport.region();
         encoder.setViewport(MTLViewport {
-            originX: 0.,
-            originY: 0.,
-            width: width as f64,
-            height: height as f64,
-            znear: 0.,
-            zfar: 1.,
+            originX: origin_x,
+            originY: origin_y,
+            width: w_px,
+            height: h_px,
+            znear: near,
+            zfar: far,
         });
+        encoder.setCullMode(match viewport.cull {
+            Cull::None => MTLCullMode::None,
+            Cull::Front => MTLCullMode::Front,
+            Cull::Back => MTLCullMode::Back,
+        });
+        encoder.setFrontFacingWinding(if viewport.clockwise {
+            MTLWinding::Clockwise
+        } else {
+            MTLWinding::CounterClockwise
+        });
+        let transform = viewport.transform();
+        // SAFETY: Metal copies exactly 32 bytes during this call. Buffer
+        // one is the vertex translator's two float4 viewport constants.
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&transform).cast(),
+                std::mem::size_of_val(&transform),
+                1,
+            );
+        }
         encoder.setScissorRect(MTLScissorRect {
             x,
             y,

@@ -23,13 +23,14 @@
 //! - R0, R1, R2, R3 -> float4 color0 [[color(0)]]
 //!
 //! All offsets are byte offsets. Each lane occupies four bytes.
-//! Position values are already in the target clip-space convention.
+//! Vertex buffer 1 carries the two float4 values used to convert Maxwell
+//! coordinates, depth and orientation to the Metal viewport.
 //!
 //! A vertex stage must write its entire position. Color is optional, but
 //! writing any color component requires writing all four. A fragment stage
 //! using IPA requires a vertex stage supplying color.
 //!
-//! Translation performs no GPU work and has no external resource bindings.
+//! Translation builds source without accessing the host graphics device.
 
 use ryubing_shader_graph::{ShaderStage, parse_graphics};
 use ryubing_shader_isa::{Decoded, decode};
@@ -409,10 +410,14 @@ impl Translator {
                 }
 
                 source.push_str("};\n\n");
-                source.push_str(&format!("vertex VertexOut vertexMain({arguments}) {{\n"));
+                let separator = if arguments.is_empty() { "" } else { ", " };
+                source.push_str(&format!("vertex VertexOut vertexMain({arguments}{separator}constant float4* vp [[buffer(1)]]) {{\n"));
                 source.push_str(&self.body);
                 source.push_str("    VertexOut out;\n");
                 source.push_str(&format!("    out.position = {position};\n"));
+                source
+                    .push_str("    out.position.xy = fma(out.position.xy, vp[0].xy, vp[1].xy);\n");
+                source.push_str("    out.position.z = fma(out.position.z, vp[0].z, out.position.w * vp[0].w);\n");
 
                 if let Some(color) = color {
                     source.push_str(&format!("    out.color = {color};\n"));
@@ -684,6 +689,12 @@ mod tests {
         assert_eq!(p.lengths(), [v.len(), f.len()]);
         assert_eq!(p.source().matches("#include").count(), 1);
         assert!(p.source().contains("vertex VertexOut vertexMain"));
+        assert_eq!(p.source().matches("[[buffer(1)]]").count(), 1);
+        assert!(
+            p.source()
+                .contains("fma(out.position.xy, vp[0].xy, vp[1].xy)")
+        );
+        assert!(p.source().contains("out.position.w * vp[0].w"));
         assert!(p.source().contains("fragment FragmentOut fragmentMain"));
         for n in 0..v.len() {
             assert!(Program::link(&v[..n], &f).is_err());

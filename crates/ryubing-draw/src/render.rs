@@ -2,7 +2,7 @@
 //! work. Only a successful draw can publish pixels to the guest address space.
 use super::{Draw, MAX_OUTPUT_VERTICES, Vertex};
 use ryubing_color::ColorTarget;
-pub use ryubing_color::blend;
+pub use ryubing_color::{blend, viewport};
 use ryubing_dma::{Access, GuestMemory};
 pub use ryubing_shader_msl::MAX_PROGRAM_BYTES;
 use ryubing_shader_msl::Program;
@@ -38,6 +38,9 @@ impl Pass<'_> {
     }
     pub fn bgra(&self) -> bool {
         self.target.bgra
+    }
+    pub fn viewport(&self) -> viewport::Viewport {
+        self.target.viewport
     }
     pub fn blend(&self) -> blend::Blend {
         self.target.blend

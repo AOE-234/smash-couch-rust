@@ -698,6 +698,10 @@ mod tests {
             assert_eq!(pass.vertices()[2].position, [0., 1., 0., 1.]);
             assert_eq!(pass.vertices()[1].color, [0., 1., 0., 1.]);
             assert_eq!(pass.mask(), 15);
+            let viewport = pass.viewport();
+            assert_eq!(viewport.region(), [0., 0., 32., 8., 0., 1.]);
+            assert_eq!(viewport.transform(), [1., 1., 1., 0., 0., 0., 0., 0.]);
+            assert_eq!(viewport.cull, ryubing_color::viewport::Cull::Back);
             let blend = pass.blend();
             let rules = blend.equations.unwrap();
             use ryubing_color::blend::{Factor, Op};
@@ -799,6 +803,17 @@ mod tests {
             (0xff8, 8 << 16),
             (0x121c, 1),
             (0x1a00, 0x1111),
+            (0x192c, 1),
+            (0x0a00, 16f32.to_bits()),
+            (0x0a04, (-4f32).to_bits()),
+            (0x0a08, 1f32.to_bits()),
+            (0x0a0c, 16f32.to_bits()),
+            (0x0a10, 4f32.to_bits()),
+            (0x0a18, 0x6420),
+            (0x0c0c, 1f32.to_bits()),
+            (0x1918, 1),
+            (0x191c, 0x901),
+            (0x1920, 0x405),
             (0x1360, 1),
             (0x1340, 1),
             (0x1344, 0x4302),

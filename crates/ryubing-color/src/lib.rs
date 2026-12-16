@@ -11,6 +11,7 @@
 //! Access checks precede transfers. A late I/O failure can leave partial writes.
 
 pub mod blend;
+pub mod viewport;
 use std::ops::Range;
 
 use ryubing_dma::{Access, GuestMemory, InlineToMemory, swizzle_gob};
@@ -146,7 +147,7 @@ fn slot(offset: u32) -> Result<usize> {
     // Only explicitly supported state fields and commands are accessible.
     // Unknown methods, padding and unsupported callbacks fail closed.
     let known = match offset {
-        o if blend::handles(o) => true,
+        o if blend::handles(o) || viewport::handles(o) => true,
         NOP | RASTERIZE_ENABLE | MASK_SHARED | SCREEN_X | SCREEN_Y | CLEAR_FLAGS | RT_CONTROL
         | Y_CONTROL | MULTISAMPLE_ENABLE | MULTISAMPLE_CONTROL | RENDER_HIGH | RENDER_LOW
         | RENDER_CONDITION | RT_MSAA_MODE | CLEAR => true,
@@ -227,6 +228,7 @@ pub struct ColorTarget {
     pub gob_y: Option<usize>,
     pub write_mask: u8,
     pub blend: blend::Blend,
+    pub viewport: viewport::Viewport,
     /// Top-left origin followed by size, in guest pixels.
     pub scissor: [u32; 4],
 }
@@ -247,10 +249,12 @@ impl ThreeD {
         if s.get(RT_MSAA_MODE) != 0
             || s.get(MULTISAMPLE_ENABLE) & 1 != 0
             || s.get(MULTISAMPLE_CONTROL) != 0
-            || s.get(Y_CONTROL) != 0
         {
-            return Err(Error::Unsupported("multisampling or Y control"));
+            return Err(Error::Unsupported("multisampling"));
         }
+        let Some(viewport) = s.viewport()? else {
+            return Ok(None);
+        };
         let control = s.get(RT_CONTROL);
         if control & 15 != 1 {
             return Err(Error::Unsupported("multiple color targets"));
@@ -307,6 +311,7 @@ impl ThreeD {
             height: surface.height as u32,
             write_mask,
             blend: s.blend()?,
+            viewport,
             bgra,
             gob_y,
             scissor: [
