@@ -1019,16 +1019,24 @@ impl BufferQueue {
         s.free_buffer();
         Ok(b)
     }
-    pub fn detach_next(&mut self) -> Result<(GraphicBuffer, Fence)> {
+    /// Select the oldest available backing. Ties keep the first slot, as
+    /// in BufferQueueProducer.DetachNextBuffer. Let the producer check
+    /// its reply buffer and recover the original bytes before committing.
+    pub fn next_detachable(&self) -> Result<(usize, &GraphicBuffer, Fence)> {
         self.live()?;
-        let s = self
-            .slots
-            .iter_mut()
-            .filter(|s| s.state == State::Free && s.buffer.is_some())
-            .min_by_key(|s| s.number)
-            .ok_or(Error::NoMemory)?;
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == State::Free)
+            .filter_map(|(i, s)| Some((i, s.buffer.as_ref()?, s.fence, s.number)))
+            .min_by_key(|(_, _, _, n)| *n)
+            .map(|(i, b, f, _)| (i, b, f))
+            .ok_or(Error::NoMemory)
+    }
+    pub fn detach_next(&mut self) -> Result<(GraphicBuffer, Fence)> {
+        let (slot, _, fence) = self.next_detachable()?;
+        let s = &mut self.slots[slot];
         let b = s.buffer.take().ok_or(Error::NoMemory)?;
-        let fence = s.fence;
         s.free_buffer();
         Ok((b, fence))
     }

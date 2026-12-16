@@ -647,10 +647,35 @@ impl Layer {
             DETACH_NEXT_BUFFER => {
                 wire(input.finish())?;
 
-                // The queue's detach_next() returns no slot identity.
-                // Equal parsed buffers can have different opaque bytes.
-                // Do not detach destructively and guess which bytes to send.
-                return Err(Failure::UnsupportedQueueFeature);
+                // IGraphicBufferProducer writes the strong graphic, strong
+                // fence and status in that order. A failed request still
+                // includes the complete empty fence with a null graphic.
+                match self.queue.next_detachable() {
+                    Ok((slot, buffer, fence)) => {
+                        capacity(
+                            output_capacity,
+                            PARCEL_HEADER_SIZE + 12 + GRAPHIC_SIZE + 12 + FENCE_SIZE + 4,
+                        )?;
+                        let graphic = self.graphics[slot]
+                            .as_ref()
+                            .ok_or(Failure::MissingGraphicBytes)?
+                            .serialize(buffer)?;
+                        out.strong_graphic(Some(&graphic));
+                        out.strong_fence(&fence);
+                        out.signed(0);
+                        self.queue.detach_next().map_err(Failure::Surface)?;
+                        self.graphics[slot] = None;
+                    }
+                    Err(error) => {
+                        capacity(
+                            output_capacity,
+                            PARCEL_HEADER_SIZE + 4 + 12 + FENCE_SIZE + 4,
+                        )?;
+                        out.strong_graphic(None);
+                        out.strong_fence(&Fence::default());
+                        out.signed(status(error)?);
+                    }
+                }
             }
 
             ATTACH_BUFFER => {
@@ -1626,6 +1651,48 @@ mod tests {
         assert_eq!(word_at(&blank.output, 16), 0);
         assert_eq!(word_at(&blank.output, 20), 8);
         assert_eq!(&blank.output[24..], &[0; 224]);
+    }
+
+    #[test]
+    fn detach_next_returns_the_exact_slot_and_never_consumes_a_short_reply() {
+        let mut state = ready();
+        transact(&mut state, 10, &words(&[0, 1, 0]), 36);
+        // These buffers parse identically but their opaque bytes differ.
+        for (slot, sentinel) in [(1, 0x7b), (0, 0x2a)] {
+            let mut g = graphic();
+            g[GRAPHIC_SIZE - 1] = sentinel;
+            let mut args = words(&[slot, 1, GRAPHIC_SIZE as u32, 0]);
+            args.extend(g);
+            assert_eq!(word_at(&transact(&mut state, 14, &args, 20).output, 16), 0);
+        }
+        assert_eq!(
+            transact(&mut state, 5, &[], 443).failure,
+            Some(Failure::OutputTooSmall)
+        );
+        assert_eq!(
+            transact(&mut state, 5, &[0; 4], 444).failure,
+            Some(Failure::Malformed)
+        );
+        for sentinel in [0x2a, 0x7b] {
+            let r = transact(&mut state, 5, &[], 444);
+            assert_eq!(r.result, 0);
+            assert_eq!(r.output.len(), 444);
+            assert_eq!(word_at(&r.output, 16), 1);
+            assert_eq!(long_at(&r.output, 20), GRAPHIC_SIZE as u64);
+            assert_eq!(r.output[28 + GRAPHIC_SIZE - 1], sentinel);
+            assert_eq!(word_at(&r.output, 392), 1);
+            assert_eq!(long_at(&r.output, 396), FENCE_SIZE as u64);
+            assert_eq!(word_at(&r.output, 404), 0);
+            assert_eq!(word_at(&r.output, 440), 0);
+        }
+        let empty = transact(&mut state, 5, &[], 72);
+        assert_eq!(empty.output.len(), 72);
+        assert_eq!(word_at(&empty.output, 16), 0);
+        assert_eq!(word_at(&empty.output, 20), 1);
+        assert_eq!(
+            word_at(&empty.output, 68),
+            status(surface::Error::NoMemory).unwrap() as u32
+        );
     }
 
     #[test]
