@@ -1,0 +1,15 @@
+[package]
+name = "smash-couch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Smash Couch for Mac in Rust"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+couch-window = {path="../couch-window"}
+couch-input = {path="../couch-input"}
+couch-mac = {path="../couch-mac"}
+couch-session = {path="../couch-session"}
+couch-setup = {path="../couch-setup"}
+ryubing-loader = {path="../ryubing-loader"}

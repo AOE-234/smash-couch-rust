@@ -1,0 +1,537 @@
+//! Keep the macOS event loop responsive while a worker validates files.
+//! Only the main thread touches AppKit, the controller adapter or the lobby.
+use crate::view;
+use couch_input::{Action, Lobby, LobbyTone, SLOT_COUNT, Scene};
+use couch_mac::{Controllers, Sounds};
+use couch_session::{LaunchOptions, Session, SessionStatus, capture_ticks};
+use couch_setup::{Preferences, Profile, SEED_SHA256, Selections, SetupStatus};
+use couch_window::{Desktop, ESCAPE, QUIT, RETURN};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Files,
+    Lobby,
+    Playing,
+}
+pub const HOME: isize = 1;
+pub const CONTROLLERS: isize = 2;
+pub const SETUP: isize = 3;
+pub const HELP: isize = 4;
+pub const PAIR: isize = 5;
+pub const SWITCH_TWO: isize = 6;
+pub const SOUND: isize = 7;
+pub const IMPORT: isize = 8;
+pub const START: isize = 9;
+pub const BACK: isize = 10;
+pub const GAME: isize = 11;
+pub const KEYS: isize = 12;
+pub const FIRMWARE: isize = 13;
+pub const EDIT: isize = 20;
+pub const REMOVE: isize = 30;
+pub const FIND: isize = 40;
+
+type Work = Result<Completed, String>;
+enum Completed {
+    Imported(SetupStatus),
+    Inspected(LaunchOptions),
+    Started(Session),
+}
+
+pub struct App {
+    pub page: Page,
+    pub prefs: Preferences,
+    pub saved: SetupStatus,
+    scan_saved: Option<JoinHandle<SetupStatus>>,
+    pub selected: Selections,
+    pub note: String,
+    pub can_save: bool,
+    pub scan: Option<String>,
+    pub scene: Scene,
+    pub working: Option<&'static str>,
+    profile: Option<Arc<Profile>>,
+    work: Option<JoinHandle<Work>>,
+    session: Option<Session>,
+    sequence: u64,
+    lobby: Lobby,
+    hardware: Controllers,
+    sound: Sounds,
+    now: Instant,
+    next_draw: Duration,
+    notice_until: Duration,
+    redraw: bool,
+    closing: bool,
+}
+
+impl App {
+    pub fn new(desktop: &Desktop) -> Self {
+        let mut lobby = Lobby::default();
+        let now = Instant::now();
+        let mut note = String::new();
+        let mut prefs = Preferences::default();
+        let mut can_save = false;
+        let mut scan_saved = None;
+        let profile = match Profile::open_default() {
+            Ok(p) => {
+                match p.preferences() {
+                    Ok(old) => {
+                        prefs = old;
+                        can_save = true;
+                    }
+                    Err(e) => note = e.to_string(),
+                }
+                // Do not import anything or touch an earlier release's data on launch.
+                match couch_session::recover(p.root(), SEED_SHA256).map_err(|e| e.to_string()) {
+                    Err(e) => {
+                        note = e;
+                        None
+                    }
+                    Ok(_) => {
+                        let p = Arc::new(p);
+                        let reader = Arc::clone(&p);
+                        scan_saved = std::thread::Builder::new()
+                            .name("read-setup".into())
+                            .spawn(move || reader.status())
+                            .ok();
+                        Some(p)
+                    }
+                }
+            }
+            Err(e) => {
+                note = e.to_string();
+                None
+            }
+        };
+        for (i, s) in prefs.names.iter().enumerate() {
+            lobby.set_label(i, s);
+        }
+        Self {
+            page: Page::Home,
+            prefs,
+            saved: SetupStatus::default(),
+            scan_saved,
+            selected: Selections::default(),
+            note,
+            can_save,
+            scan: None,
+            scene: lobby.scene(Duration::ZERO),
+            profile,
+            work: None,
+            working: None,
+            session: None,
+            sequence: 0,
+            lobby,
+            hardware: Controllers::new(desktop.main),
+            sound: Sounds::new(desktop.main),
+            now,
+            next_draw: Duration::ZERO,
+            notice_until: Duration::from_secs(10),
+            redraw: true,
+            closing: false,
+        }
+    }
+    pub fn can_setup(&self) -> bool {
+        self.profile.is_some() && self.scan_saved.is_none()
+    }
+    pub fn selected_all(&self) -> bool {
+        (self.selected.game.is_some() || self.saved.game.is_some())
+            && (self.selected.keys.is_some() || self.saved.keys)
+            && (self.selected.firmware.is_some() || self.saved.firmware)
+    }
+    fn tell(&mut self, s: impl Into<String>) {
+        self.note = s.into();
+        self.notice_until = self.now.elapsed() + Duration::from_secs(9);
+        self.redraw = true;
+    }
+    fn goto(&mut self, page: Page) {
+        self.page = page;
+        self.tell("");
+        self.next_draw = Duration::ZERO;
+        self.lobby.tick(self.now.elapsed(), false, false);
+    }
+    fn play(&self, n: LobbyTone) {
+        if self.prefs.sound {
+            self.sound.play(n)
+        }
+    }
+    fn save(&mut self) {
+        if self.can_save
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.save_preferences(&self.prefs).is_ok())
+        {
+            self.redraw = true;
+        } else {
+            self.tell("This change lasts until you close the window. Your saved names are safe.");
+        }
+    }
+    fn background(&mut self, label: &'static str, job: impl FnOnce() -> Work + Send + 'static) {
+        match std::thread::Builder::new()
+            .name("check-files".into())
+            .spawn(job)
+        {
+            Ok(worker) => {
+                self.working = Some(label);
+                self.work = Some(worker);
+                self.redraw = true;
+            }
+            Err(_) => self.tell("Your Mac is busy. Wait a moment and try again."),
+        }
+    }
+    fn import(&mut self) {
+        let Some(p) = self.profile.clone() else {
+            return;
+        };
+        if !self.selected_all() {
+            self.tell("Choose the missing files before you continue.");
+            return;
+        }
+        let selection = self.selected.clone();
+        if selection.game.is_none() && selection.keys.is_none() && selection.firmware.is_none() {
+            self.goto(Page::Lobby);
+            return;
+        }
+        self.background(
+            "Checking your files and saving a private copy…",
+            move || {
+                p.prepare()
+                    .and_then(|_| p.import(&selection))
+                    .map(Completed::Imported)
+                    .map_err(|e| e.to_string())
+            },
+        );
+    }
+    fn start(&mut self) {
+        if self.work.is_some() || self.session.is_some() || self.closing {
+            return;
+        }
+        if !self.lobby.can_launch() {
+            self.tell("Press a front button on your controller to join first.");
+            return;
+        }
+        if !self.saved.ready() {
+            self.tell(
+                "Your controller is ready. You can try the buttons here without choosing files.",
+            );
+            return;
+        }
+        let Some(p) = self.profile.clone() else {
+            return;
+        };
+        self.background("Checking the game file…", move || inspect_player(&p));
+    }
+    fn collect(&mut self, d: &Desktop) {
+        if !self.work.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        let Some(worker) = self.work.take() else {
+            return;
+        };
+        self.working = None;
+        self.redraw = true;
+        match worker.join().unwrap_or_else(|_| {
+            Err("The file check stopped early. Reopen the window and try again.".into())
+        }) {
+            Ok(Completed::Imported(status)) => {
+                self.saved = status;
+                self.selected = Selections::default();
+                self.goto(Page::Lobby);
+                self.tell("Setup saved on this Mac. The Rust player is still in development.");
+            }
+            Ok(Completed::Inspected(options)) => {
+                if !self.closing && self.lobby.can_launch() {
+                    self.background("Opening the player…", move || {
+                        Session::spawn(options)
+                            .map(Completed::Started)
+                            .map_err(|e| e.to_string())
+                    });
+                }
+            }
+            Ok(Completed::Started(session)) => {
+                self.lobby.begin_session(self.now.elapsed(), SLOT_COUNT);
+                self.sequence = 0;
+                self.session = Some(session);
+                self.goto(Page::Playing);
+                self.play(LobbyTone::Start);
+                if self.closing {
+                    self.stop()
+                }
+            }
+            Err(why) => {
+                if !self.closing {
+                    d.message("Smash Couch", &why);
+                }
+            }
+        }
+    }
+    fn stop(&mut self) {
+        if let Some(session) = &self.session {
+            session.request_return();
+            self.lobby.suspend();
+            self.tell("Returning to your controllers. Please keep this window open.");
+        }
+    }
+    fn close(&mut self, d: &Desktop) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        if self.session.is_some() {
+            self.stop();
+        }
+        if self.session.is_some() || self.working.is_some() {
+            if !d.is_open() {
+                d.show();
+            }
+            self.tell("Finishing safely. This window will close when that’s done.");
+        }
+    }
+    fn choose(&mut self, d: &Desktop, index: isize) {
+        let options: (&str, &[&str], &mut Option<PathBuf>) = match index {
+            GAME => (
+                "Choose your full game, ending in .xci or .nsp.",
+                &["xci", "nsp"],
+                &mut self.selected.game,
+            ),
+            KEYS => (
+                "Choose the file named prod.keys from your own Switch.",
+                &["keys"],
+                &mut self.selected.keys,
+            ),
+            _ => (
+                "Choose your Switch system software. Leave the ZIP closed.",
+                &["zip"],
+                &mut self.selected.firmware,
+            ),
+        };
+        if let Some(file) = d.pick_file(options.0, options.1) {
+            *options.2 = Some(file);
+            self.tell("");
+        }
+    }
+    fn click(&mut self, d: &Desktop, tag: isize) {
+        if tag == QUIT {
+            self.close(d);
+            return;
+        }
+        if self.working.is_some() || self.closing {
+            return;
+        }
+        if self.session.is_some() {
+            if tag == BACK || tag == ESCAPE || tag == RETURN {
+                self.stop()
+            }
+            return;
+        }
+        match tag {
+            HOME | ESCAPE => self.goto(Page::Home),
+            RETURN => match self.page {
+                Page::Home => self.goto(Page::Lobby),
+                Page::Files => self.import(),
+                Page::Lobby => self.start(),
+                _ => {}
+            },
+            CONTROLLERS => self.goto(Page::Lobby),
+            SETUP if self.can_setup() => self.goto(Page::Files),
+            HELP => view::help(d, self.page),
+            PAIR => {
+                if d.bluetooth_settings() {
+                    self.tell("In Bluetooth, choose your controller. Come back here and press a front button.");
+                } else {
+                    self.tell("Open System Settings on your Mac, then choose Bluetooth.");
+                }
+            }
+            SWITCH_TWO => {
+                self.hardware.connect_switch_2();
+                self.tell("Hold the small sync button until the lights move. Allow Bluetooth if your Mac asks.");
+            }
+            SOUND => {
+                self.prefs.sound = !self.prefs.sound;
+                self.save();
+                self.play(LobbyTone::Join);
+            }
+            GAME | KEYS | FIRMWARE => self.choose(d, tag),
+            IMPORT => self.import(),
+            START => self.start(),
+            _ if (EDIT..EDIT + 8).contains(&tag) => {
+                let i = (tag - EDIT) as usize;
+                if let Some(name) =
+                    d.rename(&format!("Name for player {}", i + 1), &self.prefs.names[i])
+                {
+                    if self.lobby.set_label(i, &name) {
+                        self.prefs.names[i] = name.trim().into();
+                        self.save();
+                        self.next_draw = Duration::ZERO;
+                    } else {
+                        self.tell("Type a name on one line using 1 to 48 letters or numbers.");
+                    }
+                }
+            }
+            _ if (REMOVE..REMOVE + 8).contains(&tag) => {
+                if self.lobby.remove_player((tag - REMOVE) as usize).is_some() {
+                    self.play(LobbyTone::Leave);
+                }
+                self.next_draw = Duration::ZERO;
+            }
+            _ if (FIND..FIND + 8).contains(&tag) => {
+                if let Some(pad) = &self.scene.slots[(tag - FIND) as usize].controller {
+                    self.hardware.identify(&self.lobby, pad.id);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn session_tick(&mut self, d: &Desktop) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if let Some(report) = session.tick() {
+            self.session = None;
+            self.lobby.end_session(self.now.elapsed());
+            self.goto(Page::Lobby);
+            if !self.closing {
+                d.show();
+                if report.success {
+                    self.tell(report.message)
+                } else {
+                    d.message("The player closed", &report.message)
+                }
+            }
+            return;
+        }
+        match session.status() {
+            SessionStatus::Running => {
+                if self.closing {
+                    return;
+                }
+                let channel = session.input();
+                self.sequence = self.sequence.saturating_add(1);
+                let frame =
+                    self.lobby
+                        .packet(channel.token(), self.sequence, capture_ticks().max(1));
+                if channel.send(&frame).is_err() {
+                    self.stop();
+                }
+            }
+            SessionStatus::Stopping(status) | SessionStatus::NeedsAttention(status) => {
+                self.lobby.suspend();
+                if self.note != status {
+                    self.tell(status);
+                }
+            }
+            SessionStatus::Finished => {}
+        }
+    }
+    pub fn render(&mut self, d: &Desktop) {
+        view::draw(d, self);
+        self.redraw = false;
+    }
+    pub fn step(&mut self, d: &Desktop) -> bool {
+        let in_lobby = self.page == Page::Lobby && d.is_front() && self.working.is_none();
+        let wait = if in_lobby || self.session.is_some() {
+            self.lobby.poll_interval(in_lobby)
+        } else {
+            Duration::from_millis(100)
+        };
+        d.events(wait);
+        if !d.is_open() {
+            self.close(d)
+        }
+        while let Some(tag) = d.click() {
+            self.click(d, tag)
+        }
+        if self
+            .scan_saved
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && let Some(reader) = self.scan_saved.take()
+        {
+            self.saved = reader.join().unwrap_or_default();
+            self.redraw = true;
+        }
+        self.collect(d);
+        if self.closing && self.work.is_none() && self.session.is_none() {
+            return false;
+        }
+        let now = self.now.elapsed();
+        if !self.closing && (self.page == Page::Lobby || self.session.is_some()) {
+            self.hardware.poll(&mut self.lobby);
+            let front = self
+                .session
+                .as_ref()
+                .is_some_and(|s| d.front_pid() == Some(s.pid()));
+            let active = self.page == Page::Lobby && d.is_front() && self.working.is_none();
+            for event in self.lobby.tick(now, active, front) {
+                match event {
+                    Action::Joined { .. } | Action::Paired { .. } => self.play(LobbyTone::Join),
+                    Action::Left { .. } => self.play(LobbyTone::Leave),
+                    Action::Start if active => self.start(),
+                    Action::Return => self.stop(),
+                    Action::TooSoon => {
+                        self.tell("Everyone’s joining. Wait a moment, then press Start again.")
+                    }
+                    Action::Full => {
+                        self.tell("All eight places are taken. Choose Leave to free one.")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.session_tick(d);
+        if self.notice_until <= now && !self.note.is_empty() && self.session.is_none() {
+            self.tell("");
+        }
+        if now >= self.next_draw && matches!(self.page, Page::Lobby | Page::Playing) {
+            self.next_draw = now + Duration::from_millis(33);
+            let scene = self.lobby.scene(now);
+            let scan = self.hardware.bluetooth_status();
+            if scene != self.scene || scan != self.scan {
+                self.scene = scene;
+                self.scan = scan;
+                self.redraw = true;
+            }
+        }
+        if self.redraw {
+            self.render(d)
+        }
+        true
+    }
+}
+
+fn inspect_player(profile: &Profile) -> Work {
+    let resources = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|d| d.join("Resources")))
+        .ok_or_else(|| "Open Smash Couch from the app in Applications.".to_string())?;
+    let gate = profile.launch_gate(&resources).map_err(|e| e.to_string())?;
+    // Stop before creating a session, doing a save backup or launching a
+    // player if the package uses the still-unported retail content loader.
+    let mut file = std::fs::File::open(&gate.game)
+        .map_err(|_| "Reconnect the drive with your game and try again.")?;
+    let partition = ryubing_loader::Partition::open(&mut file).map_err(|e| e.to_string())?;
+    if partition
+        .entries()
+        .any(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
+    {
+        return Err("Your setup is saved. The Rust preview cannot play this game yet. Use the original Mac preview to play.".into());
+    }
+    if partition.get("main.npdm").is_none() || partition.get("main").is_none() {
+        return Err(
+            "The Rust player cannot open this file yet. Your original file is safe.".into(),
+        );
+    }
+    Ok(Completed::Inspected(LaunchOptions {
+        root: gate.root,
+        runtime_app: gate.app,
+        game: gate.game,
+        seed_sha256: gate.seed_sha256.to_owned(),
+        player_count: SLOT_COUNT,
+    }))
+}
