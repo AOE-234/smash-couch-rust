@@ -50,6 +50,7 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         return Err(Error::Ipc);
     }
     let valid = match (service, cmd) {
+        (Some(FileSystem), 1) => pid && copies.is_empty(),
         (Some(Video), 3) => matches!(copies, [CURRENT_PROCESS, _]) && !pid,
         (Some(Application(am::ROOT)), 0) | (Some(AudioManager), 1 | 3) => {
             pid && copies == [CURRENT_PROCESS]
@@ -80,6 +81,9 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(LocalUser(user::Service::Profile)), 11)
         | (Some(LocalUser(user::Service::Settings)), 5 | 11) => {
             inputs == 0 && d.receive_list.entries().is_empty() && d.receive.len() == 1
+        }
+        (Some(ProgramData), 0) => {
+            inputs == 0 && d.receive.len() == 1 && d.receive_list.entries().is_empty()
         }
         (Some(Video), 0) => inputs == 1 && outputs == 0,
         (Some(Video), 1) => inputs <= 1 && outputs <= 1,
@@ -115,6 +119,11 @@ impl Services {
             (Some(Hid), 100 | 109) => 16,
             (Some(Hid), 0 | 101..=104) => 8,
             (Some(HidResource), 0) => 0,
+            (Some(FileSystem), 1) => 8,
+            (Some(FileSystem), 200 | 1005) => 0,
+            (Some(FileSystem), 205) => 1,
+            (Some(ProgramData), 0) => 16,
+            (Some(ProgramData), 4) => 0,
             (Some(Video), 0) => 0,
             (Some(Video), 1 | 11 | 12) => 8,
             (Some(Video), 2 | 3) => 4,
@@ -133,6 +142,7 @@ impl Services {
         use Service::*;
         match (service, cmd) {
             (None, 1 | 2 | 4) => Some(true),
+            (Some(FileSystem), 200 | 205) => Some(false),
             (Some(Clock(time::Service::Root)), 20) => Some(true),
             (Some(Clock(time::Service::Root)), 0..=5)
             | (Some(LocalUser(user::Service::Account)), 5)

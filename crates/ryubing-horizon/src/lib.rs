@@ -101,7 +101,7 @@ impl Process {
         let mut entry = None;
         let mut priority = 44;
         let mut core = 0;
-        let mut title_id = 0;
+        let mut title_id = image.assets.control.as_ref().map_or(0, |c| c.program_id);
         let mut stack_size = 0x10_0000u64;
         if let Some(meta) = image.metadata {
             if !meta.is_64_bit() {
@@ -201,6 +201,17 @@ impl Process {
             exited: false,
         };
         this.services.applet.program_id = Some(title_id);
+        this.services.storage.image = image.assets.romfs;
+        if let Some(control) = image.assets.control {
+            this.services.account = this
+                .services
+                .account
+                .with_user_account_switch_lock(control.switch_locked);
+            this.services.applet.display_version = control.display_version;
+            if let Some(lang) = &mut this.services.applet.language {
+                lang.supported = control.supported_languages;
+            }
+        }
         this.services.applet.user = Some(this.services.account.user_id());
         this.services.clock = ryubing_clock::State::new(unix_seconds, *b"Smash Couch time");
         let handle = this.create_thread(pc, 0, STACK_TOP, priority, core)?;

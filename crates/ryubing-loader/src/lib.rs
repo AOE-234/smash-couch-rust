@@ -1,6 +1,8 @@
 //! Read-only file loading. No paths from a guest are opened on the host.
 #![forbid(unsafe_code)]
 
+mod assets;
+pub use assets::{Assets, Control};
 mod executable;
 mod partition;
 mod process;

@@ -2,6 +2,7 @@
 //! as host file names, network destinations, or operating system handles.
 mod application;
 mod sound;
+mod storage;
 mod video;
 mod wire;
 use crate::{
@@ -25,6 +26,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Service {
     Manager,
+    FileSystem,
+    ProgramData,
     LocalUser(user::Service),
     Clock(time::Service),
     Hid,
@@ -87,6 +90,7 @@ pub(super) struct Services {
     pub clock: time::State,
     pub time_pages: Vec<u64>,
     pub account: user::State,
+    pub storage: storage::Storage,
     pub mappings: Vec<u64>,
     pub style: u32,
     pub ids: Vec<u32>,
@@ -194,6 +198,7 @@ impl Services {
             clock: time::State::new(0, *b"Smash Couch time"),
             time_pages: vec![],
             account: user::State::default(),
+            storage: Default::default(),
             mappings: vec![],
             style: ryubing_hid::DEFAULT_STYLE_MASK,
             ids: (0..8).collect(),
@@ -280,6 +285,7 @@ impl Services {
                     }
                     Answer::child(match &name[..n] {
                         b"nvdrv" => Service::Video,
+                        b"fsp-srv" => Service::FileSystem,
                         b"acc:u0" => Service::LocalUser(user::Service::Account),
                         b"set" => Service::LocalUser(user::Service::Settings),
                         b"time:u" => Service::Clock(time::Service::Root),
@@ -293,6 +299,7 @@ impl Services {
                 _ => return Err(Error::Service("service manager", cmd)),
             },
             Service::Video => self.video(call, objects)?,
+            Service::FileSystem | Service::ProgramData => self.program_data(service, call)?,
             Service::LocalUser(s) => {
                 if call
                     .req

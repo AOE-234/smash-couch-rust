@@ -102,6 +102,7 @@ fn sub(data: &[u8], row: usize) -> Result<&[u8]> {
 }
 #[derive(Debug)]
 pub struct ProcessImage {
+    pub assets: crate::Assets,
     pub metadata: Option<ProcessMetadata>,
     pub modules: Vec<(String, Executable)>,
 }
@@ -115,6 +116,11 @@ impl ProcessImage {
             .unwrap_or("main")
             .to_owned();
         Ok(Self {
+            assets: if image.kind == Kind::Nro {
+                crate::Assets::nro(data)?
+            } else {
+                crate::Assets::default()
+            },
             metadata: None,
             modules: vec![(name, image)],
         })
@@ -153,6 +159,7 @@ impl ProcessImage {
             }
         }
         Ok(Self {
+            assets: crate::Assets::default(),
             metadata: Some(metadata),
             modules,
         })
