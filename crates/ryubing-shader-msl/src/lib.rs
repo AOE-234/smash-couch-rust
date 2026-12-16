@@ -36,6 +36,7 @@
 //!
 //! Translation builds source without accessing the host graphics device.
 
+mod float;
 mod sample;
 use ryubing_shader_graph::{ShaderStage, parse_graphics};
 use ryubing_shader_isa::{Decoded, decode};
@@ -288,7 +289,6 @@ impl Translator {
         let d = (raw & RD) as usize;
         let a = ((raw >> 8) & 0xff) as usize;
         let b = ((raw >> 20) & 0xff) as usize;
-        let c = ((raw >> 39) & 0xff) as usize;
 
         let imm32 = Value::Bits(((raw & IMM32) >> 20) as u32);
 
@@ -369,58 +369,6 @@ impl Translator {
                 return self.write(d, imm32);
             }
 
-            "FaddC" if form(0x4c58_0000_0000_0000, RD | RA | CBUF) => {
-                format!("{} + {}", self.read(a)?, self.operand(raw)?)
-            }
-            "FmulC" if form(0x4c68_0000_0000_0000, RD | RA | CBUF) => {
-                format!("{} * {}", self.read(a)?, self.operand(raw)?)
-            }
-            "FfmaC" if form(0x4980_0000_0000_0000, RD | RA | RC | CBUF) => {
-                format!(
-                    "fma({}, {}, {})",
-                    self.read(a)?,
-                    self.operand(raw)?,
-                    self.read(c)?
-                )
-            }
-            "FfmaRc" if form(0x5180_0000_0000_0000, RD | RA | RC | CBUF) => {
-                format!(
-                    "fma({}, {}, {})",
-                    self.read(a)?,
-                    self.read(c)?,
-                    self.operand(raw)?
-                )
-            }
-            "FaddR" if form(0x5c58_0000_0000_0000, RD | RA | RB) => {
-                format!("{} + {}", self.read(a)?, self.read(b)?)
-            }
-
-            "FmulR" if form(0x5c68_0000_0000_0000, RD | RA | RB) => {
-                format!("{} * {}", self.read(a)?, self.read(b)?)
-            }
-
-            "FfmaR" if form(0x5980_0000_0000_0000, RD | RA | RB | RC) => {
-                format!(
-                    "fma({}, {}, {})",
-                    self.read(a)?,
-                    self.read(b)?,
-                    self.read(c)?,
-                )
-            }
-
-            "Fadd32i" if form(0x0800_0000_0000_0000, RD | RA | IMM32) => {
-                format!("{} + {imm32}", self.read(a)?)
-            }
-
-            "Fmul32i" if form(0x1e00_0000_0000_0000, RD | RA | IMM32) => {
-                format!("{} * {imm32}", self.read(a)?)
-            }
-
-            "Ffma32i" if form(0x0c00_0000_0000_0000, RD | RA | IMM32) => {
-                // The previous destination value is the addend.
-                format!("fma({}, {imm32}, {})", self.read(a)?, self.read(d)?)
-            }
-
             "Tex" | "Texs" => {
                 if stage != Stage::Fragment {
                     return Err(WrongStage);
@@ -491,7 +439,7 @@ impl Translator {
                 format!("{value} * {}", self.read(b)?)
             }
 
-            _ => return Err(UnsupportedEncoding),
+            _ => self.float(op)?,
         };
 
         // Each arithmetic instruction produces at most one short statement.
@@ -1353,21 +1301,119 @@ mod tests {
     }
 
     #[test]
+    fn signed_scaled_and_saturated_float_inputs_keep_the_original_order() {
+        let mut words = FRAGMENT[..4].to_vec();
+        words.extend([
+            0x5c58_0000_0017_0000 | (1 << 48) | (1 << 46) | (1 << 49) | (1 << 45) | (1 << 50),
+            0x5c68_0000_0027_0001 | (1 << 41) | (1 << 48),
+            0x5980_0080_0037_0002 | (1 << 50) | (1 << 49) | (1 << 48),
+            END,
+        ]);
+        let text = source(Stage::Fragment, &words);
+        for expected in [
+            "t4 = clamp(-abs(in.color.x) + -abs(in.color.y), 0.0f, 1.0f)",
+            "t5 = (t4 * 0.5f) * -in.color.z",
+            "t6 = clamp(fma(t4, -in.color.w, -t5), 0.0f, 1.0f)",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in {text}");
+        }
+        for (scale, k) in ["0.5f", "0.25f", "0.125f", "8.0f", "4.0f", "2.0f"]
+            .iter()
+            .enumerate()
+        {
+            let word = 0x5c68_0000_0017_0001 | ((scale as u64 + 1) << 41);
+            let mut input = FRAGMENT[..4].to_vec();
+            input.extend([word, END]);
+            assert!(
+                source(Stage::Fragment, &input)
+                    .contains(&format!("(in.color.x * {k}) * in.color.y"))
+            );
+        }
+    }
+
+    #[test]
+    fn split_immediates_move_and_arithmetic_have_different_bit_patterns() {
+        let mut words = FRAGMENT[..4].to_vec();
+        let negative = (1u64 << 56) | (0x3f800 << 20);
+        words.extend([
+            0x3858_0000_0007_0000 | negative,
+            0x3868_0000_0007_0101 | (0x40000u64 << 20),
+            0x3280_0000_0007_0202 | negative | (1 << 39),
+            0x3860_0000_0007_0303 | (7 << 39) | negative | (1 << 42),
+            0x5c60_0000_0027_0100 | (7 << 39),
+            END,
+        ]);
+        let text = source(Stage::Fragment, &words);
+        for expected in [
+            "in.color.x + as_type<float>(0xbf800000u)",
+            "in.color.y * as_type<float>(0x40000000u)",
+            "fma(in.color.z, as_type<float>(0xbf800000u), t5)",
+            "max(in.color.w, as_type<float>(0xbf800000u))",
+            "min(t5, t6)",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in {text}");
+        }
+    }
+
+    #[test]
+    fn single_precision_functions_and_range_reduction_link_with_real_program_headers() {
+        for (op, func) in [
+            (0, "cos"),
+            (1, "sin"),
+            (2, "exp2"),
+            (3, "log2"),
+            (4, "1.0f / "),
+            (5, "rsqrt"),
+            (8, "sqrt"),
+        ] {
+            let mut words = FRAGMENT[..4].to_vec();
+            words.extend([
+                0x5c90_0000_0017_0004 | (1 << 45) | (1 << 49) | (1 << 39),
+                0x5080_0000_0007_0400 | (op << 20) | (1 << 50),
+                END,
+            ]);
+            let linked = Program::link(&graphics(1, &VERTEX), &graphics(5, &words)).unwrap();
+            assert!(linked.source().contains("t4 = -abs(in.color.y)"));
+            assert!(
+                linked
+                    .source()
+                    .contains(&format!("t5 = clamp({func}(t4), 0.0f, 1.0f)"))
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_min_max_unsupported_math_and_scale_never_guess() {
+        for word in [
+            0x5c60_0000_0017_0000,
+            0x5c68_0000_0017_0000 | (7 << 41),
+            0x5080_0000_0067_0000,
+            0x5080_0000_0077_0000,
+            0x5080_0000_0097_0000,
+            0x5080_0000_0007_0000 | (1 << 47),
+        ] {
+            let mut words = FRAGMENT[..4].to_vec();
+            words.extend([word, END]);
+            assert_eq!(failure(Stage::Fragment, &words).kind, UnsupportedEncoding);
+        }
+    }
+
+    #[test]
     fn rejects_arithmetic_modifiers_memory_and_control_flow() {
         for word in [
-            CONSTANT[0] ^ (1 << 12),           // partial MOV32I quad mask
-            0x5c98_0780_0047_0005 ^ (1 << 39), // partial MOV quad mask
-            0x5c58_0000_0057_0400 | (1 << 39), // rounding
-            0x5c58_0000_0057_0400 | (1 << 44), // FTZ
-            0x5c58_0000_0057_0400 | (1 << 47), // write CC
-            0x5c58_0000_0057_0400 | (1 << 48), // negate
-            0x5c68_0000_0047_0001 | (1 << 41), // scale
-            0x5980_0080_0057_0402 | (1 << 50), // saturation
-            0x5980_0080_0057_0402 | (1 << 53), // FMZ mode
-            0x4c98_0780_0007_0000 ^ (1 << 39), // partial MOV constant buffer quad mask
-            0xeed0_0000_0007_0000,             // LDG
-            0xe240_0000_0007_0000,             // BRA
-            0xe330_0000_0007_000f,             // KIL
+            CONSTANT[0] ^ (1 << 12),                       // partial MOV32I quad mask
+            0x5c98_0780_0047_0005 ^ (1 << 39),             // partial MOV quad mask
+            0x5c58_0000_0057_0400 | (1 << 39),             // rounding
+            0x5c58_0000_0057_0400 | (1 << 44),             // FTZ
+            0x5c58_0000_0057_0400 | (1 << 47),             // write CC
+            0x5c58_0000_0057_0400 | (1 << 48) | (1 << 44), // negate with FTZ
+            0x5c68_0000_0047_0001 | (1 << 41) | (1 << 44), // scaled FMZ
+            0x5980_0080_0057_0402 | (1 << 50) | (1 << 51), // rounded saturation
+            0x5980_0080_0057_0402 | (1 << 53),             // FMZ mode
+            0x4c98_0780_0007_0000 ^ (1 << 39),             // partial MOV constant buffer quad mask
+            0xeed0_0000_0007_0000,                         // LDG
+            0xe240_0000_0007_0000,                         // BRA
+            0xe330_0000_0007_000f,                         // KIL
         ] {
             let error = failure(Stage::Fragment, &[word, END]);
 
