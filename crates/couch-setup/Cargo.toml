@@ -1,0 +1,26 @@
+[package]
+name = "couch-setup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Local first-run setup and verified player handoff for Smash Couch"
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zeroize = "1"
+# ZipIterable streams the central directory and preserves duplicate names.
+# Its API is version-specific, so keep this exact requirement.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+sha2 = "0.10"
