@@ -760,6 +760,7 @@ dependencies = [
  "ryubing-applet",
  "ryubing-arbiter",
  "ryubing-audio",
+ "ryubing-audio-config",
  "ryubing-audio-out",
  "ryubing-clock",
  "ryubing-color",

@@ -94,6 +94,7 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(Display(vi::Service::ApplicationDisplay)), 1000 | 2020) => {
             inputs == 0 && outputs == 1
         }
+        (Some(s @ (RendererManager | AudioDevice(_))), _) => renderer::descriptors(s, cmd, d),
         (Some(AudioManager | Audio(_)), _) => inputs <= 1 && outputs <= 1, // Exact layout in sound.rs.
         (Some(Application(_)), 10) => inputs <= 1 && outputs == 0,
         (Some(Application(_)), 11) => inputs == 0 && outputs <= 1,
@@ -132,6 +133,11 @@ impl Services {
             (Some(Video), 2 | 3) => 4,
             (Some(Application(s)), _) => self.applet.inline_size(s, cmd),
             (Some(Display(s)), _) => display_size(s, cmd),
+            (Some(RendererManager), 1) => 0x34,
+            (Some(RendererManager), 2) => 8,
+            (Some(RendererManager), 4) => 16,
+            (Some(AudioDevice(_)), 1 | 7) => 4,
+            (Some(AudioDevice(_)), 0..=8 | 10..=14) => 0,
             (Some(AudioManager), 0 | 2) => 0,
             (Some(AudioManager), 1 | 3) => 16,
             (Some(Audio(_)), 3 | 6 | 7) => 8,
@@ -152,10 +158,12 @@ impl Services {
             | (Some(LocalUser(user::Service::Account)), 5)
             | (Some(Manager), 1)
             | (Some(Hid), 0)
+            | (Some(RendererManager), 2 | 4)
             | (Some(AudioManager), 1 | 3)
             | (Some(Display(vi::Service::Root)), 0)
             | (Some(Display(vi::Service::ApplicationDisplay)), 100 | 103) => Some(false),
             (Some(HidResource), 0)
+            | (Some(AudioDevice(_)), 4 | 11 | 12)
             | (Some(Audio(_)), 4)
             | (Some(Display(vi::Service::ApplicationDisplay)), 5202)
             | (Some(Display(vi::Service::Relay)), 2) => Some(true),

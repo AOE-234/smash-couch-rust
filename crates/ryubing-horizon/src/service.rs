@@ -1,6 +1,7 @@
 //! Process-local HLE transport. Guest names are matched exactly, never used
 //! as host file names, network destinations, or operating system handles.
 mod application;
+mod renderer;
 mod saves;
 mod sound;
 mod storage;
@@ -37,6 +38,8 @@ pub(super) enum Service {
     Application(am::Service),
     Display(vi::Service),
     Video,
+    RendererManager,
+    AudioDevice(renderer::Device),
     AudioManager,
     Audio(audio::SessionId),
 }
@@ -100,6 +103,7 @@ pub(super) struct Services {
     pub active: bool,
     pub applet: am::Applet<application::Host>,
     copied_events: BTreeMap<am::Event, std::rc::Weak<Cell<bool>>>,
+    renderer: renderer::Renderer,
     pub sound: Option<audio::Manager>,
     pub video: video::Video,
 }
@@ -209,6 +213,7 @@ impl Services {
             active: false,
             applet: application::new(),
             copied_events: BTreeMap::new(),
+            renderer: Default::default(),
             sound: None,
             video: video::Video::default(),
         }
@@ -297,6 +302,7 @@ impl Services {
                         b"hid" => Service::Hid,
                         b"appletOE" => Service::Application(am::ROOT),
                         b"vi:u" => Service::Display(vi::Service::Root),
+                        b"audren:u" => Service::RendererManager,
                         b"audout:u" => Service::AudioManager,
                         _ => return Err(Error::Service("service manager", cmd)),
                     })
@@ -395,6 +401,8 @@ impl Services {
             Service::HidResource => return Err(Error::Service("controller memory", cmd)),
             Service::Application(s) => self.application(s, call)?,
             Service::Display(s) => self.display(s, call)?,
+            Service::RendererManager => self.renderer.manage(call)?,
+            Service::AudioDevice(dev) => self.renderer.device(dev, call)?,
             Service::AudioManager | Service::Audio(_) => self.sound(service, call)?,
         };
         Ok(answer)
