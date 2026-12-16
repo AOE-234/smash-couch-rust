@@ -20,6 +20,7 @@ pub enum Page {
     Lobby,
     Playing,
 }
+pub const CLOSE_PLAYER: isize = 19;
 pub const HOME: isize = 1;
 pub const CONTROLLERS: isize = 2;
 pub const SETUP: isize = 3;
@@ -48,7 +49,9 @@ pub struct App {
     pub page: Page,
     pub prefs: Preferences,
     pub saved: SetupStatus,
-    scan_saved: Option<JoinHandle<SetupStatus>>,
+    scan_saved: Option<JoinHandle<Result<SetupStatus, String>>>,
+    pub profile_error: Option<String>,
+    pub needs_attention: bool,
     pub selected: Selections,
     pub note: String,
     pub can_save: bool,
@@ -97,9 +100,19 @@ impl App {
                         let reader = Arc::clone(&p);
                         scan_saved = std::thread::Builder::new()
                             .name("read-setup".into())
-                            .spawn(move || reader.status())
+                            .spawn(move || {
+                                reader
+                                    .prepare()
+                                    .map(|_| reader.status())
+                                    .map_err(|e| e.to_string())
+                            })
                             .ok();
-                        Some(p)
+                        if scan_saved.is_none() {
+                            note="Your Mac could not check your setup. Reopen the preview to try again.".into();
+                            None
+                        } else {
+                            Some(p)
+                        }
                     }
                 }
             }
@@ -117,10 +130,16 @@ impl App {
             saved: SetupStatus::default(),
             scan_saved,
             selected: Selections::default(),
-            note,
+            note: note.clone(),
             can_save,
             scan: None,
             scene: lobby.scene(Duration::ZERO),
+            profile_error: if profile.is_none() {
+                Some(note.clone())
+            } else {
+                None
+            },
+            needs_attention: false,
             profile,
             work: None,
             working: None,
@@ -135,6 +154,9 @@ impl App {
             redraw: true,
             closing: false,
         }
+    }
+    pub fn checking_setup(&self) -> bool {
+        self.scan_saved.is_some()
     }
     pub fn can_setup(&self) -> bool {
         self.profile.is_some() && self.scan_saved.is_none()
@@ -287,6 +309,9 @@ impl App {
             self.stop();
         }
         if self.session.is_some() || self.working.is_some() {
+            if !d.is_open() && self.closing && self.session.is_some() {
+                d.show();
+            }
             if !d.is_open() {
                 d.show();
             }
@@ -319,6 +344,17 @@ impl App {
     fn click(&mut self, d: &Desktop, tag: isize) {
         if tag == QUIT {
             self.close(d);
+            return;
+        }
+        if tag == CLOSE_PLAYER && self.needs_attention {
+            if let Some(session) = &self.session
+                && matches!(session.status(), SessionStatus::NeedsAttention(_))
+                && d.confirm_stop()
+            {
+                session.request_stop();
+                self.needs_attention = false;
+                self.tell("Closing the player and checking your settings…");
+            }
             return;
         }
         if self.working.is_some() || self.closing {
@@ -388,12 +424,13 @@ impl App {
             _ => {}
         }
     }
-    fn session_tick(&mut self, d: &Desktop) {
+    fn session_tick(&mut self, d: &Desktop, captured: u64) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
         if let Some(report) = session.tick() {
             self.session = None;
+            self.needs_attention = false;
             self.lobby.end_session(self.now.elapsed());
             self.goto(Page::Lobby);
             if !self.closing {
@@ -406,16 +443,23 @@ impl App {
             }
             return;
         }
-        match session.status() {
+        let status = session.status();
+        let needs = matches!(status, SessionStatus::NeedsAttention(_));
+        if self.needs_attention != needs {
+            self.needs_attention = needs;
+            self.redraw = true;
+            if needs {
+                d.show();
+            }
+        }
+        match status {
             SessionStatus::Running => {
                 if self.closing {
                     return;
                 }
                 let channel = session.input();
                 self.sequence = self.sequence.saturating_add(1);
-                let frame =
-                    self.lobby
-                        .packet(channel.token(), self.sequence, capture_ticks().max(1));
+                let frame = self.lobby.packet(channel.token(), self.sequence, captured);
                 if channel.send(&frame).is_err() {
                     self.stop();
                 }
@@ -453,7 +497,17 @@ impl App {
             .is_some_and(JoinHandle::is_finished)
             && let Some(reader) = self.scan_saved.take()
         {
-            self.saved = reader.join().unwrap_or_default();
+            match reader.join().unwrap_or_else(|_| {
+                Err("Your setup check stopped early. Please reopen the app.".into())
+            }) {
+                Ok(status) => self.saved = status,
+                Err(why) => {
+                    self.profile = None;
+                    self.can_save = false;
+                    self.profile_error = Some(why.clone());
+                    self.tell(why);
+                }
+            }
             self.redraw = true;
         }
         self.collect(d);
@@ -461,6 +515,9 @@ impl App {
             return false;
         }
         let now = self.now.elapsed();
+        // SCINPUT2 capture time precedes hardware sampling, even when a
+        // slow platform call delays the remainder of this update.
+        let captured = capture_ticks().max(1);
         if !self.closing && (self.page == Page::Lobby || self.session.is_some()) {
             self.hardware.poll(&mut self.lobby);
             let front = self
@@ -473,7 +530,8 @@ impl App {
                     Action::Joined { .. } | Action::Paired { .. } => self.play(LobbyTone::Join),
                     Action::Left { .. } => self.play(LobbyTone::Leave),
                     Action::Start if active => self.start(),
-                    Action::Return => self.stop(),
+                    Action::Return if front => self.stop(),
+                    Action::Return => {}
                     Action::TooSoon => {
                         self.tell("Everyone’s joining. Wait a moment, then press Start again.")
                     }
@@ -484,7 +542,14 @@ impl App {
                 }
             }
         }
-        self.session_tick(d);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| d.front_pid() != Some(s.pid()))
+        {
+            self.lobby.pause_for_focus();
+        }
+        self.session_tick(d, captured);
         if self.notice_until <= now && !self.note.is_empty() && self.session.is_none() {
             self.tell("");
         }
@@ -513,7 +578,9 @@ fn inspect_player(profile: &Profile) -> Work {
     let gate = profile.launch_gate(&resources).map_err(|e| e.to_string())?;
     // Stop before creating a session, doing a save backup or launching a
     // player if the package uses the still-unported retail content loader.
-    let mut file = std::fs::File::open(&gate.game)
+    let mut file = gate
+        .game_file
+        .try_clone()
         .map_err(|_| "Reconnect the drive with your game and try again.")?;
     let partition = ryubing_loader::Partition::open(&mut file).map_err(|e| e.to_string())?;
     if partition
@@ -530,7 +597,7 @@ fn inspect_player(profile: &Profile) -> Work {
     Ok(Completed::Inspected(LaunchOptions {
         root: gate.root,
         runtime_app: gate.app,
-        game: gate.game,
+        game: gate.game_file,
         seed_sha256: gate.seed_sha256.to_owned(),
         player_count: SLOT_COUNT,
     }))

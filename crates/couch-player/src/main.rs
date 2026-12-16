@@ -39,11 +39,11 @@ fn duration(ticks: u64) -> Duration {
 impl Player {
     fn open(launch: Launch) -> Result<Self> {
         let (bridge, image) = match launch {
-            Launch::Managed { data, game } => {
+            Launch::Managed { data } => {
                 let bridge = PlayerBridge::connect(&data)?;
-                (Some(bridge), launch::read_image(&game, true)?)
+                (Some(bridge), launch::inherited_image()?)
             }
-            Launch::Standalone(file) => (None, launch::read_image(&file, false)?),
+            Launch::Standalone(file) => (None, launch::read_image(&file)?),
         };
         let mut process = Process::load(image)?;
         let hid = Hid::new();
@@ -83,14 +83,16 @@ impl Player {
             match self.process.run(SLICE, counter(now))? {
                 Run::Exited => return Ok(None),
                 Run::WaitingUntil(ticks) => self.due = duration(ticks),
-                Run::Budget => self.due = now,
+                // Yield to the host between compute-bound slices. Timestamp
+                // after execution so a slow slice cannot consume its own rest.
+                Run::Budget => self.due = self.start.elapsed() + Duration::from_millis(1),
             }
         }
         let wait = self
             .next_input
             .min(self.due)
             .saturating_sub(self.start.elapsed());
-        Ok(Some(wait))
+        Ok(Some(wait.max(Duration::from_micros(500))))
     }
 }
 

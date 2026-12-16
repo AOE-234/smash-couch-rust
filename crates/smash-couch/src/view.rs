@@ -1,10 +1,28 @@
 use crate::app::*;
-use couch_input::{Controller, SlotPhase, short_name};
+use couch_input::{Controller, SlotPhase};
 use couch_window::{ACCENT, Desktop, INK, MUTED, NSView, PANEL};
 use std::path::Path;
 
 const READY: u32 = 0x193a3b;
 const HINT: u32 = 0xf9d895;
+
+fn device_label(p: &Controller) -> &'static str {
+    let name = p.name.to_ascii_lowercase();
+    for (needle, label) in [
+        ("joy-con 2", "Joy-Con 2"),
+        ("joy-con", "Joy-Con"),
+        ("dualsense", "DualSense"),
+        ("dualshock", "DualShock"),
+        ("gamecube", "GameCube"),
+        ("pro controller", "Switch Pro"),
+        ("xbox", "Xbox"),
+    ] {
+        if name.contains(needle) {
+            return label;
+        }
+    }
+    p.family.display_name()
+}
 
 fn clipped(s: &str, n: usize) -> String {
     let mut clean = s.chars().filter(|c| !c.is_control());
@@ -164,10 +182,14 @@ fn home(d: &Desktop, v: &NSView, m: &App) {
     );
     let caption = if !m.note.is_empty() {
         m.note.as_str()
+    } else if m.checking_setup() {
+        "Checking your saved files… You can try controllers now."
     } else if m.can_setup() {
         "Your old app, files and saves stay where they are."
     } else {
-        "File setup is unavailable. Close other copies of this preview and reopen it."
+        m.profile_error
+            .as_deref()
+            .unwrap_or("File setup is unavailable. You can still try a controller.")
     };
     d.label(
         v,
@@ -291,7 +313,7 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
     } else if let Some(waiting) = s.waiting.first() {
         format!(
             "{} is connected. Press {} or another front button to join.",
-            clipped(short_name(&waiting.name), 34),
+            device_label(waiting),
             waiting.family.join_label()
         )
     } else if s.joined_count == 0 {
@@ -322,7 +344,7 @@ fn lobby(d: &Desktop, v: &NSView, m: &App) {
             if ready { INK } else { MUTED },
         );
         if let Some(p) = &slot.controller {
-            let desc = format!("{}{}", clipped(short_name(&p.name), 15), battery(p));
+            let desc = format!("{}{}", device_label(p), battery(p));
             d.label(v, [x + 13., y + 38., 170., 21.], &desc, 12., 0., MUTED);
             let labels = p.face_labels();
             let key: Vec<_> = labels
@@ -487,6 +509,16 @@ fn playing(d: &Desktop, v: &NSView, m: &App) {
         MUTED,
     );
     d.label(v, [35., 292., 775., 97.], &m.note, 16., 0.2, ACCENT);
+    if m.needs_attention {
+        d.button(
+            v,
+            [302., 425., 235., 48.],
+            "Close stuck player…",
+            CLOSE_PLAYER,
+            false,
+            true,
+        );
+    }
     d.button(
         v,
         [33., 425., 248., 48.],

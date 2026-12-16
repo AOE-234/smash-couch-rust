@@ -180,8 +180,7 @@ fn verified_executable(options: &LaunchOptions) -> Result<PathBuf> {
     let folder = app.join("Contents/MacOS");
     let executable = folder.join("CouchPlayer");
     if app.file_name().is_none_or(|name| name != "CouchPlayer.app")
-        || !options.game.is_absolute()
-        || !fs::symlink_metadata(&options.game)?.is_file()
+        || !options.game.metadata()?.is_file()
     {
         return Err(SessionError::new(
             "Check the game and the player included with Smash Couch.",
@@ -214,7 +213,7 @@ fn verified_executable(options: &LaunchOptions) -> Result<PathBuf> {
 
 fn player_command(
     executable: &Path,
-    game: &Path,
+    game: &std::fs::File,
     profile: &Profile,
     channel: &InputChannel,
     nonce: &str,
@@ -230,7 +229,7 @@ fn player_command(
         .arg("-r")
         .arg(&data)
         .args(["--graphics-backend", "metal", "--fullscreen"])
-        .arg(game);
+        .arg("--game-stdin");
     // Only inherit the small set needed by a Mac application. Old debugging,
     // loader, library and emulation settings cannot override this session.
     child.env_clear();
@@ -283,7 +282,7 @@ fn player_command(
         profile.lease.session_id
     ))?;
     child
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(game.try_clone()?))
         .stdout(log.try_clone()?)
         .stderr(log);
     Ok(child)
@@ -574,7 +573,7 @@ mod tests {
         let profile = Profile::open(&LaunchOptions {
             root,
             runtime_app: "CouchPlayer.app".into(),
-            game: "game.xci".into(),
+            game: tempfile::tempfile().unwrap().into(),
             player_count: 3,
             seed_sha256: hash(&seed),
         })
@@ -588,7 +587,9 @@ mod tests {
         let (_tmp, profile) = fixture();
         let endpoint = Endpoint::open().unwrap();
         let nonce = encode(secret().unwrap());
-        let game = profile.path.join("My game & friends.xci");
+        let game_file = profile.path.join("My game & friends.xci");
+        fs::write(&game_file, b"sample").unwrap();
+        let game = fs::File::open(&game_file).unwrap();
         let executable = profile.path.join("Contents/MacOS/CouchPlayer");
         let command =
             player_command(&executable, &game, &profile, &endpoint.channel, &nonce).unwrap();
@@ -603,7 +604,7 @@ mod tests {
                 OsStr::new("--graphics-backend"),
                 OsStr::new("metal"),
                 OsStr::new("--fullscreen"),
-                game.as_os_str(),
+                OsStr::new("--game-stdin"),
             ]
         );
         let vars: BTreeMap<_, _> = command
@@ -624,7 +625,7 @@ mod tests {
         for value in [
             nonce.as_str(),
             &encode(endpoint.channel.token()),
-            game.to_str().unwrap(),
+            "My game & friends.xci",
         ] {
             assert!(!receipt.contains(value));
         }

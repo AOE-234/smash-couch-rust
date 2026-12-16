@@ -256,6 +256,37 @@ impl Lobby {
         true
     }
 
+    /// Timeout one physical controller. The other half of a pair stays live.
+    pub fn silence_switch2_part(&mut self, id: u64) {
+        let Some(pad) = self.pads.iter_mut().find(|p| p.ids.contains(&id)) else {
+            return;
+        };
+        let left = pad.id() == id;
+        let Some((first, second)) = &mut pad.parts else {
+            return;
+        };
+        if left {
+            first.silence()
+        } else if let Some(part) = second.as_mut() {
+            part.silence()
+        }
+        let state = first.sample(second.as_ref());
+        pad.feed(state);
+        pad.hold_since = None;
+    }
+
+    /// Use when a different app is active. No held button or shortcut
+    /// crosses a focus change. Return to live input only after release.
+    pub fn pause_for_focus(&mut self) {
+        self.reset_chord();
+        self.actions_were_allowed = false;
+        for seat in &mut self.slots {
+            if seat.connection.is_some() {
+                seat.update(PadSample::NEUTRAL, true);
+            }
+        }
+    }
+
     /// The first well-formed report adds this connection to the lobby. An
     /// adapter must discard late notifications from a disconnected device.
     pub fn switch2_report(&mut self, id: u64, kind: JoyCon2Kind, bytes: &[u8]) -> bool {

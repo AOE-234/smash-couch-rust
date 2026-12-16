@@ -10,7 +10,7 @@ use std::{
 };
 
 pub enum Launch {
-    Managed { data: PathBuf, game: PathBuf },
+    Managed { data: PathBuf },
     Standalone(PathBuf),
 }
 impl Launch {
@@ -25,12 +25,9 @@ impl Launch {
                     && name == "metal"
                     && fullscreen == "--fullscreen"
                     && Path::new(data).is_absolute()
-                    && Path::new(game).is_absolute() =>
+                    && game == "--game-stdin" =>
             {
-                Ok(Self::Managed {
-                    data: data.into(),
-                    game: game.into(),
-                })
+                Ok(Self::Managed { data: data.into() })
             }
             _ => Err(
                 "Open Smash Couch to use the player. Developers can use --program with a single executable or an unpacked code package.",
@@ -40,7 +37,19 @@ impl Launch {
 }
 const MAX_MODULE: u64 = 256 * 1024 * 1024;
 
-pub fn read_image(file: &Path, package: bool) -> Result<ProcessImage, Error> {
+/// stdin is a duplicate of the read-only descriptor selected by the parent.
+/// Seek back to the beginning after preflight inspected the package directory.
+pub fn inherited_image() -> Result<ProcessImage, Error> {
+    use std::io::Seek;
+    let mut stream = File::from(rustix::io::dup(std::io::stdin()).map_err(std::io::Error::from)?);
+    if !stream.metadata()?.is_file() {
+        return Err(Error::Unsupported);
+    }
+    stream.rewind()?;
+    ProcessImage::package(&mut stream)
+}
+
+pub fn read_image(file: &Path) -> Result<ProcessImage, Error> {
     let mut f = File::from(
         open(
             file,
@@ -53,16 +62,15 @@ pub fn read_image(file: &Path, package: bool) -> Result<ProcessImage, Error> {
     if !metadata.is_file() {
         return Err(Error::Unsupported);
     }
-    if package
-        || file
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "nsp" | "xci" | "pfs0" | "hfs0"
-                )
-            })
+    if file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "nsp" | "xci" | "pfs0" | "hfs0"
+            )
+        })
     {
         return ProcessImage::package(&mut f);
     }
@@ -93,9 +101,10 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        assert!(parse("-r /Data --graphics-backend metal --fullscreen /game.nsp").is_ok());
+        assert!(parse("-r /Data --graphics-backend metal --fullscreen --game-stdin").is_ok());
         assert!(parse("--program own.nro").is_ok());
         for bad in [
+            "-r /Data --graphics-backend metal --fullscreen /game.nsp",
             "",
             "--program",
             "-r Data --graphics-backend metal --fullscreen /test",

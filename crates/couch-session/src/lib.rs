@@ -89,7 +89,8 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct LaunchOptions {
     pub root: PathBuf,
     pub runtime_app: PathBuf,
-    pub game: PathBuf,
+    /// Already-open, checked regular file. No game path goes into process arguments.
+    pub game: Arc<std::fs::File>,
     pub seed_sha256: String,
     pub player_count: usize,
 }

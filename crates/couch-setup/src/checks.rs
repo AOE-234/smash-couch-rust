@@ -8,6 +8,11 @@ use zeroize::Zeroizing;
 
 /// A format screen, not a title, ownership, or playability check.
 pub fn check_game(path: &Path) -> Result<()> {
+    open_game(path).map(drop)
+}
+
+/// Validate the same no-follow descriptor that will go to the player.
+pub(crate) fn open_game(path: &Path) -> Result<File> {
     use SetupError::Game;
     let ext = path.extension().ok_or(Game)?;
     let (offset, signature) = if ext.eq_ignore_ascii_case("xci") {
@@ -27,7 +32,8 @@ pub fn check_game(path: &Path) -> Result<()> {
     if header != signature {
         return Err(Game);
     }
-    Ok(())
+    file.rewind().map_err(|_| Game)?;
+    Ok(file)
 }
 
 /// Check a selected file without keeping its contents.

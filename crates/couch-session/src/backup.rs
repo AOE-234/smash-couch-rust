@@ -62,7 +62,7 @@ fn check_depth(depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_tree(source: &Dir, target: &Dir, depth: usize) -> io::Result<()> {
+fn copy_tree(source: &Dir, target: &Dir, depth: usize, saved: &mut bool) -> io::Result<()> {
     check_depth(depth)?;
     for name in source.names()? {
         if excluded(&name) {
@@ -70,7 +70,12 @@ fn copy_tree(source: &Dir, target: &Dir, depth: usize) -> io::Result<()> {
         }
         match source.kind(&name)? {
             Some(FileType::Directory) => {
-                copy_tree(&source.sub(&name)?, &target.create(&name)?, depth + 1)?;
+                copy_tree(
+                    &source.sub(&name)?,
+                    &target.create(&name)?,
+                    depth + 1,
+                    saved,
+                )?;
             }
             Some(FileType::RegularFile) => {
                 let mut reader = source.reader(&name, false)?;
@@ -84,6 +89,7 @@ fn copy_tree(source: &Dir, target: &Dir, depth: usize) -> io::Result<()> {
                     return Err(invalid("A save changed while it was being copied."));
                 }
                 file.sync_all()?;
+                *saved |= copied > 0;
             }
             _ => {
                 return Err(invalid(
@@ -234,9 +240,13 @@ fn snapshot_at(
 
     let partial = format!(".partial-{}", Uuid::new_v4());
     let tree = dest.create(&partial)?;
+    let mut has_save_bytes = false;
     let result = (|| {
         for (parts, folder) in sources {
-            copy_tree(&folder, &enter(&tree, parts, true)?, 0)?;
+            copy_tree(&folder, &enter(&tree, parts, true)?, 0, &mut has_save_bytes)?;
+        }
+        if !has_save_bytes {
+            return Ok(());
         }
         let record = Marker {
             version: 1,
@@ -255,6 +265,15 @@ fn snapshot_at(
         }
         return Err(error);
     }
+    if !has_save_bytes {
+        if !tree.same_as(&dest.sub(&partial)?)? {
+            return Err(invalid("Backup staging folder changed."));
+        }
+        remove_copy(&tree, 0)?;
+        dest.unlink(&partial, true)?;
+        dest.sync()?;
+        return Ok(None);
+    }
     dest.rename_new(&partial, name)?;
     prune(&dest, keep)?;
     Ok(Some(path.join(DEST).join(name)))
@@ -265,6 +284,30 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
 
+    #[test]
+    fn a_keys_only_session_cannot_replace_the_only_real_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let root = Dir::open(&path).unwrap();
+        let data = root.create("Data").unwrap();
+        let system = data.create("system").unwrap();
+        system.create_file("prod.keys", b"excluded").unwrap();
+        let save = enter(&data, SOURCES[0], true).unwrap();
+        save.create_file("progress", b"saved").unwrap();
+        let saved = snapshot_at(&path, &root, &data, "auto-20261127T034112Z", 1)
+            .unwrap()
+            .unwrap();
+        save.unlink("progress", false).unwrap();
+        assert!(
+            snapshot_at(&path, &root, &data, "auto-20261127T034113Z", 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fs::read(saved.join("bis/user/save/progress")).unwrap(),
+            b"saved"
+        );
+    }
     #[test]
     fn scope_excludes_keys_and_pruning_protects_edits() {
         let tmp = tempfile::tempdir().unwrap();

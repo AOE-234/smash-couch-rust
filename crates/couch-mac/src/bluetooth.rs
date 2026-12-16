@@ -29,7 +29,7 @@ enum Event {
     Services(Peripheral),
     Characteristics(Peripheral, Retained<CBService>),
     Subscribed(Peripheral),
-    Report(Peripheral, Vec<u8>),
+    Report(Peripheral, Vec<u8>, Instant),
 }
 #[derive(Default)]
 struct Inbox {
@@ -124,7 +124,7 @@ define_class!(
                 }
                 let bytes = data.to_vec();
                 if JoyCon2Report::decode(&bytes).is_some() {
-                    self.push(Event::Report(p.retain(), bytes))
+                    self.push(Event::Report(p.retain(), bytes, Instant::now()))
                 }
             }
         }
@@ -169,6 +169,7 @@ struct Device {
     since: Instant,
     subscribed: Option<Instant>,
     received: bool,
+    last_report: Option<Instant>,
     enable_step: usize,
     mask: Option<u8>,
     closing: bool,
@@ -262,6 +263,14 @@ impl Wireless {
             if d.closing {
                 continue;
             }
+            // A notification can stop without a disconnect callback. Do not
+            // send the last pressed state under fresh packet timestamps.
+            if d.last_report
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(150))
+            {
+                lobby.silence_switch2_part(d.id);
+                d.last_report = None;
+            }
             if !d.received {
                 if d.since.elapsed() >= joycon::CONNECT_TIMEOUT {
                     expired.push(key);
@@ -337,6 +346,7 @@ impl Wireless {
                             since: Instant::now(),
                             subscribed: None,
                             received: false,
+                            last_report: None,
                             enable_step: 0,
                             mask: None,
                             closing: false,
@@ -396,9 +406,14 @@ impl Wireless {
                         d.subscribed = Some(Instant::now())
                     }
                 }
-                Event::Report(p, bytes) => {
+                Event::Report(p, bytes, at) => {
                     if let Some(d) = self.devices.get_mut(&key(&p)).filter(|d| !d.closing) {
-                        d.received |= lobby.switch2_report(d.id, d.kind, &bytes);
+                        if at.elapsed() < std::time::Duration::from_millis(150)
+                            && lobby.switch2_report(d.id, d.kind, &bytes)
+                        {
+                            d.received = true;
+                            d.last_report = Some(at);
+                        }
                     }
                 }
                 Event::Failed(p) => self.cancel(key(&p), lobby),

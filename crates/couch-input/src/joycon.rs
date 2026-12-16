@@ -254,6 +254,12 @@ impl Part {
         }
     }
 
+    pub(crate) fn silence(&mut self) {
+        self.latest.buttons = 0;
+        self.latest.left = [2048; 2];
+        self.latest.right = [2048; 2];
+        self.sticks = [[0.; 2]; 2];
+    }
     pub fn reattach(self) -> Self {
         Self::new(self.kind, self.latest)
     }

@@ -290,6 +290,15 @@ impl Desktop {
         alert.addButtonWithTitle(&text("OK"));
         alert.runModal();
     }
+    pub fn confirm_stop(&self) -> bool {
+        let alert = NSAlert::new(self.main);
+        alert.setMessageText(&text("Close the unresponsive player?"));
+        alert.setInformativeText(&text("Anything you haven’t saved in this session may be lost. This closes only the player opened by this window."));
+        alert.addButtonWithTitle(&text("Keep waiting"));
+        alert.addButtonWithTitle(&text("Close player"));
+        alert.runModal() == NSAlertSecondButtonReturn
+    }
+
     pub fn rename(&self, title: &str, current: &str) -> Option<String> {
         let alert = NSAlert::new(self.main);
         alert.setMessageText(&text(title));

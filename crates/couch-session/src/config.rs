@@ -175,7 +175,17 @@ impl Settings {
 
     pub fn apply(&self, root: &Dir, data: &Dir) -> Result<()> {
         match optional(root.read(BACKUP, LIMIT))? {
-            None => root.create_file(BACKUP, &self.seed)?,
+            None => {
+                // Keep a partial first write out of the one file trusted for
+                // recovery. A crash can strand a unique temporary file only.
+                let staging = format!(".seed-{}.part", uuid::Uuid::new_v4());
+                root.create_file(&staging, &self.seed)?;
+                if let Err(e) = root.rename_new(&staging, BACKUP) {
+                    let _ = root.remove_verified(&staging, &self.seed);
+                    return Err(e.into());
+                }
+                root.verify(BACKUP, &self.seed)?;
+            }
             Some(previous) if previous == self.seed => (),
             Some(_) => {
                 return Err(SessionError::new(

@@ -294,7 +294,9 @@ impl Profile {
         let data = self.dir.child("Data").map_err(|_| SetupError::Profile)?;
         check_tree(&data, 0, &mut 1_000_000).map_err(|_| SetupError::Profile)?;
         self.confirm_location().map_err(|_| SetupError::Profile)?;
+        let game_file = std::sync::Arc::new(checks::open_game(&game)?);
         Ok(LaunchGate {
+            game_file,
             root: self.root.clone(),
             data: self.data(),
             config: self.data().join(CONFIG),

@@ -37,6 +37,7 @@ pub struct LaunchGate {
     pub data: PathBuf,
     pub config: PathBuf,
     pub game: PathBuf,
+    pub game_file: std::sync::Arc<std::fs::File>,
     pub app: PathBuf,
     pub executable: PathBuf,
     pub manifest: PathBuf,
