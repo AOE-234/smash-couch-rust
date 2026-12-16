@@ -183,6 +183,9 @@ impl Services {
 
 impl Process {
     pub fn set_foreground(&mut self, foreground: bool) -> Result<()> {
+        if !foreground {
+            self.touch(ryubing_hid::TouchEvent::End(None))?;
+        }
         let focus = if foreground { Focus::In } else { Focus::Out };
         self.services
             .applet

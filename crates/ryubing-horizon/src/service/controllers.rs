@@ -2,6 +2,7 @@
 //! values. The two extra destinations do not share a slot with players 1–8.
 use super::*;
 use crate::memory::{Fault, PAGE};
+use ryubing_hid::{Device, PERIPHERAL_SIZE, Peripherals, TouchEvent};
 use ryubing_hid::{HANDHELD_SLOT, NPAD_COUNT, NPAD_OFFSET, NPAD_SIZE, UNKNOWN_SLOT};
 
 const INVALID_ID: u32 = (123 << 9) | 202;
@@ -24,6 +25,7 @@ pub(super) struct Npads {
     joy_hold: u64,
     handheld: u64,
     home_protection: bool,
+    peripherals: Option<Peripherals>,
 }
 
 fn player(id: u32) -> Option<usize> {
@@ -54,6 +56,21 @@ impl Services {
         let cmd = call.cmd;
         Ok(match cmd {
             0 => Answer::child(Service::HidResource),
+            1 | 11 | 21 | 31 => {
+                let device = match cmd {
+                    1 => Device::DebugPad,
+                    11 => Device::Touch,
+                    21 => Device::Mouse,
+                    _ => Device::Keyboard,
+                };
+                self.npads
+                    .peripherals
+                    .get_or_insert_with(Peripherals::default)
+                    .activate(device)
+                    .map_err(|_| Error::Ipc)?;
+                self.publish_peripherals(call.memory)?;
+                Answer::default()
+            }
             100 => {
                 let style = call.scalar()?;
                 if style & !ryubing_hid::IMPLEMENTED_STYLE_MASK != 0 {
@@ -132,6 +149,23 @@ impl Services {
         })
     }
 
+    fn publish_peripherals(&mut self, memory: &mut AddressSpace) -> Result<()> {
+        let Some(state) = self.npads.peripherals.as_ref() else {
+            return Ok(());
+        };
+        for (i, block) in state.bytes().as_chunks::<BLOCK>().0.iter().enumerate() {
+            let offset = i * BLOCK;
+            let old = &mut self.hid[offset..offset + BLOCK];
+            if block != old {
+                for &addr in &self.mappings {
+                    memory.update_shared_page(addr, offset, block)?;
+                }
+                old.copy_from_slice(block);
+            }
+        }
+        Ok(())
+    }
+
     fn assign(&mut self, slot: usize, single: bool, memory: &mut AddressSpace) -> Result<()> {
         let pos = NPAD_OFFSET + slot * NPAD_SIZE;
         let offset = pos - HEADER;
@@ -166,6 +200,11 @@ impl Services {
                 continue;
             }
             let offset = index * BLOCK;
+            // Once activated, these records belong to the guest services.
+            // The independent controller snapshot must not reset them.
+            if offset < PERIPHERAL_SIZE && self.npads.peripherals.is_some() {
+                continue;
+            }
             let mut overridden;
             let mut copy = fresh;
             let mut notify = None;
@@ -197,6 +236,40 @@ impl Services {
             }
         }
         Ok(changed)
+    }
+}
+
+const _: () = assert!(PERIPHERAL_SIZE.is_multiple_of(BLOCK) && PERIPHERAL_SIZE < NPAD_OFFSET);
+
+impl crate::Process {
+    /// Update the guest's non-controller records once per emulated tick.
+    /// The application does not pass Mac key presses or raw mouse data.
+    pub fn sample_peripherals(&mut self) -> Result<()> {
+        let Some(state) = &mut self.services.npads.peripherals else {
+            return Ok(());
+        };
+        state.sample().map_err(|_| Error::Ipc)?;
+        self.services.publish_peripherals(&mut self.memory)
+    }
+
+    pub fn touch_active(&self) -> bool {
+        !self.services.mappings.is_empty()
+            && self
+                .services
+                .npads
+                .peripherals
+                .as_ref()
+                .is_some_and(|s| s.active(Device::Touch))
+    }
+
+    pub fn touch(&mut self, event: TouchEvent) -> Result<()> {
+        let Some(state) = &mut self.services.npads.peripherals else {
+            return Ok(());
+        };
+        if state.touch(event).map_err(|_| Error::Ipc)? {
+            self.services.publish_peripherals(&mut self.memory)?;
+        }
+        Ok(())
     }
 }
 

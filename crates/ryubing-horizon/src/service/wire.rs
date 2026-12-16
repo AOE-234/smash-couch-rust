@@ -59,9 +59,10 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(LocalUser(user::Service::Account)), 50 | 100 | 140 | 160)
         | (Some(Manager), 0)
         | (Some(Display(vi::Service::ApplicationDisplay)), 2020) => pid && copies.is_empty(),
-        (Some(Hid), 0 | 100..=104 | 106 | 109 | 120..=124 | 128 | 129 | 131 | 132) => {
-            copies.is_empty()
-        }
+        (
+            Some(Hid),
+            0 | 1 | 11 | 21 | 31 | 100..=104 | 106 | 109 | 120..=124 | 128 | 129 | 131 | 132,
+        ) => copies.is_empty(),
         _ => handles.is_none(),
     };
     if !valid {
@@ -124,7 +125,7 @@ impl Services {
             (Some(Clock(s)), _) => time::inline_size(s, cmd).ok_or(Error::Service("clock", cmd))?,
             (Some(Manager), 0 | 1) => 8,
             (Some(Hid), 108) => 4,
-            (Some(Hid), 0 | 101..=104 | 121 | 129) => 8,
+            (Some(Hid), 0 | 1 | 11 | 21 | 31 | 101..=104 | 121 | 129) => 8,
             (Some(Hid), 100 | 109 | 120 | 122 | 124 | 128 | 131 | 132) => 16,
             (Some(Hid), 106 | 123) => 24,
             (Some(HidResource), 0) => 0,

@@ -11,7 +11,7 @@ fn command(id: u32, value: u64) -> Command {
     let (len, pid) = match id {
         106 | 123 => (24, true),
         108 => (4, false),
-        103 | 104 | 121 | 129 => (8, true),
+        1 | 11 | 21 | 31 | 103 | 104 | 121 | 129 => (8, true),
         _ => (16, true),
     };
     let mut data = vec![0; len];
@@ -251,4 +251,96 @@ fn no_notification_when_the_request_cannot_return_a_handle() {
         Err(Error::Resource)
     ));
     assert!(!p.services.npads.changes[0].get());
+}
+
+#[test]
+fn touch_history_survives_controller_updates_and_reaches_every_mapping() {
+    let mut p = load(&[0x14000000]);
+    let h = root(&mut p);
+    let mut hid = Hid::new();
+    let mut pads = [Pad::default(); 8];
+    p.set_input(hid.bytes()).unwrap();
+    let copies = [0x1_0000u64, 0x4000_0000];
+    for base in copies {
+        p.memory
+            .map_image(
+                base,
+                &p.services.hid,
+                HID_SIZE as u64,
+                State::Shared,
+                Permissions::Read,
+            )
+            .unwrap();
+        p.services.mappings.push(base);
+    }
+    assert!(!p.touch_active());
+    p.touch(TouchEvent::Begin([400, 250])).unwrap();
+    for cmd in [1, 11, 21, 31, 103] {
+        request(&mut p, h, cmd, 0, 0);
+    }
+    assert!(p.touch_active());
+    let value = |p: &Process, at| u64::from_le_bytes(p.memory.bytes::<8>(at).unwrap());
+    for base in copies {
+        for offset in [0, 0x400, 0x3400, 0x3800] {
+            assert_eq!(value(&p, base + offset + 24), 16);
+            assert_eq!(value(&p, base + offset + 32), 17);
+        }
+    }
+    p.touch(TouchEvent::Begin([400, 250])).unwrap();
+    pads[2] = Pad::connected(Style::JoyDual).unwrap();
+    p.update_controllers(&mut hid, &pads).unwrap();
+    p.touch(TouchEvent::End(None)).unwrap();
+    p.sample_peripherals().unwrap();
+    for base in copies {
+        let start = base + 0x400 + 32 + 0x298 + 8;
+        assert_eq!(value(&p, start), 18);
+        assert_eq!(value(&p, start + 24), 1);
+        assert_eq!(value(&p, start + 32), 400 + (250 << 32));
+        assert_eq!(value(&p, start + 0x298 + 24), 2);
+        assert_eq!(value(&p, start + 2 * 0x298 + 8), 0);
+        assert_eq!(value(&p, base + (NPAD_OFFSET + 2 * NPAD_SIZE) as u64), 4);
+        let keyboard = base + 0x3800 + 32 + 56;
+        assert_eq!(value(&p, keyboard), 18);
+        assert_eq!(p.memory.bytes::<40>(keyboard + 16).unwrap(), [0; 40]);
+        let mouse = base + 0x3400 + 32 + 48;
+        assert_eq!(p.memory.bytes::<32>(mouse + 16).unwrap(), [0; 32]);
+    }
+}
+
+#[test]
+fn window_focus_loss_and_the_last_unmap_both_release_touch() {
+    let mut p = load(&[0x14000000]);
+    let h = root(&mut p);
+    request(&mut p, h, 11, 0, 0);
+    let handle = p.objects.insert(Object::HidMemory).unwrap();
+    let map = |p: &mut Process, syscall: u16, base: u64| {
+        p.threads[0].cpu.x[..4].copy_from_slice(&[u64::from(handle), base, HID_SIZE as u64, 1]);
+        p.supervise(0, syscall).unwrap();
+        assert_eq!(p.threads[0].cpu.x[0], 0);
+    };
+    let latest = |p: &Process| {
+        let area = &p.services.hid[0x400..];
+        let index = u64::from_le_bytes(area[16..24].try_into().unwrap()) as usize;
+        let off = 32 + index * 0x298 + 8;
+        (
+            u32::from_le_bytes(area[off + 8..off + 12].try_into().unwrap()),
+            u32::from_le_bytes(area[off + 24..off + 28].try_into().unwrap()),
+        )
+    };
+    map(&mut p, 0x13, 0x10000);
+    map(&mut p, 0x13, 0x4000_0000);
+    p.touch(TouchEvent::Begin([4, 20])).unwrap();
+    assert_eq!(latest(&p), (1, 1));
+    p.set_foreground(false).unwrap();
+    assert_eq!(latest(&p), (1, 2));
+    p.set_foreground(true).unwrap();
+    p.touch(TouchEvent::Begin([5, 40])).unwrap();
+    map(&mut p, 0x14, 0x10000);
+    assert_eq!(latest(&p), (1, 1));
+    map(&mut p, 0x14, 0x4000_0000);
+    assert_eq!(latest(&p), (1, 2));
+    assert!(!p.touch_active());
+    map(&mut p, 0x13, 0x10000);
+    p.sample_peripherals().unwrap();
+    assert_eq!(latest(&p), (0, 0));
 }

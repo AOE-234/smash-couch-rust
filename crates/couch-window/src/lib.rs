@@ -27,6 +27,15 @@ pub const ACCENT: u32 = 0x59ebcd;
 pub const BACKGROUND: u32 = 0x171a20;
 pub const PANEL: u32 = 0x242932;
 
+/// Only primary-button events from the foreground player's own content
+/// view. Coordinates are local backing pixels measured from the top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Down([f64; 2]),
+    Drag([f64; 2]),
+    Up([f64; 2]),
+}
+
 type Inbox = RefCell<VecDeque<isize>>;
 
 define_class!(
@@ -211,6 +220,16 @@ impl Desktop {
     /// Keep a bounded event batch. Even a flood of mouse moves should not
     /// starve controller polling, child-process cleanup or the emulated CPU.
     pub fn events(&self, wait: Duration) {
+        self.pump(wait, None);
+    }
+
+    /// The launcher never uses this path. No tracking monitors are set up.
+    pub fn player_events(&self, wait: Duration, view: &NSView) -> Vec<Pointer> {
+        self.pump(wait, Some(view))
+    }
+
+    fn pump(&self, wait: Duration, view: Option<&NSView>) -> Vec<Pointer> {
+        let mut contacts = Vec::new();
         let end = NSDate::dateWithTimeIntervalSinceNow(wait.as_secs_f64());
         let now = NSDate::date();
         for n in 0..32 {
@@ -249,12 +268,46 @@ impl Desktop {
                     continue;
                 }
             }
+            if let Some(view) = view
+                && matches!(
+                    e.r#type(),
+                    NSEventType::LeftMouseDown
+                        | NSEventType::LeftMouseDragged
+                        | NSEventType::LeftMouseUp
+                )
+                && self.is_front()
+                && self.can_draw()
+                && e.windowNumber() == self.window.windowNumber()
+                && self
+                    .window
+                    .contentView()
+                    .is_some_and(|v| std::ptr::eq(&*v, view))
+            {
+                let p = view
+                    .convertPointToBacking(view.convertPoint_fromView(e.locationInWindow(), None));
+                let bounds = view.convertRectToBacking(view.bounds());
+                let y = p.y - bounds.origin.y;
+                let xy = [
+                    p.x - bounds.origin.x,
+                    if view.isFlipped() {
+                        y
+                    } else {
+                        bounds.size.height - y
+                    },
+                ];
+                match e.r#type() {
+                    NSEventType::LeftMouseDown => contacts.push(Pointer::Down(xy)),
+                    NSEventType::LeftMouseUp => contacts.push(Pointer::Up(xy)),
+                    _ => contacts.push(Pointer::Drag(xy)),
+                }
+            }
             self.app.sendEvent(&e);
             if !self.target.ivars().borrow().is_empty() {
                 break;
             }
         }
         self.app.updateWindows();
+        contacts
     }
 
     fn rect(&self, [x, top, w, h]: [f64; 4]) -> NSRect {

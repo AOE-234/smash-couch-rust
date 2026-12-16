@@ -56,6 +56,7 @@ pub fn run(launch: Launch) -> Result<()> {
             if clock.tick(elapsed, |left| {
                 screen.as_ref().map_or(0, |output| output.correction(left))
             }) {
+                player.process.sample_peripherals()?;
                 player.process.display_refresh();
             }
             if foreground != window.is_front() {
@@ -108,7 +109,14 @@ pub fn run(launch: Launch) -> Result<()> {
             }
             // A sleeping guest can still wait on a display event. Wake for
             // the next guest tick even on a hidden or high-refresh screen.
-            window.events(delay.min(clock.until_next(player.start.elapsed())));
+            let wait = delay.min(clock.until_next(player.start.elapsed()));
+            if let Some(output) = &screen
+                && player.process.touch_active()
+            {
+                output.input(&window, &mut player.process, wait)?;
+            } else {
+                window.events(wait);
+            }
             while let Some(tag) = window.click() {
                 if matches!(tag, QUIT | ESCAPE) {
                     if player

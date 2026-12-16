@@ -514,6 +514,11 @@ impl Process {
                             && self.memory.unmap(x[1], x[2], State::Shared).is_ok()
                         {
                             maps.retain(|p| *p != x[1]);
+                            if maps.is_empty()
+                                && matches!(self.objects.get(x[0] as u32), Some(Object::HidMemory))
+                            {
+                                self.touch(ryubing_hid::TouchEvent::End(None))?;
+                            }
                             0
                         } else {
                             INVALID_MEMORY
