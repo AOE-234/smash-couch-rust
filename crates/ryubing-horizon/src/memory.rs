@@ -75,8 +75,32 @@ pub enum Fault {
 }
 type Result<T> = std::result::Result<T, Fault>;
 
+/// A hot block of AArch64 instructions fits in a few lines. Keep only
+/// immutable executable bytes, owned here so an address table move can
+/// never invalidate a borrowed pointer. A tag of zero is always invalid
+/// because guest mappings must start at or above PAGE.
+const LINE: usize = 64;
+const LINES: usize = 64;
+struct Instructions {
+    tags: [u64; LINES],
+    data: [[u8; LINE]; LINES],
+    #[cfg(test)]
+    fills: usize,
+}
+impl Default for Instructions {
+    fn default() -> Self {
+        Self {
+            tags: [0; LINES],
+            data: [[0; LINE]; LINES],
+            #[cfg(test)]
+            fills: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AddressSpace {
+    instructions: Box<Instructions>,
     blocks: BTreeMap<u64, Block>,
     pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
 }
@@ -181,6 +205,11 @@ impl AddressSpace {
         let old = self.blocks.get(&start).ok_or(Fault::Unmapped)?;
         if old.size != size || old.state != expected {
             return Err(Fault::Range);
+        }
+        // Only CodeStatic + RX can be cached. protect and resize_heap
+        // reject that state. Unmapping is the sole way to replace it.
+        if old.state == State::CodeStatic {
+            self.instructions.tags.fill(0);
         }
         self.pages.retain(|k, _| *k < start || *k >= end);
         self.blocks.remove(&start);
@@ -453,7 +482,35 @@ impl Memory for AddressSpace {
         self.get(addr, dst, Permissions::Read)
     }
     fn fetch(&mut self, addr: u64, dst: &mut [u8]) -> Result<()> {
-        self.get(addr, dst, Permissions::ReadExecute)
+        if dst.len() != 4 || addr & 3 != 0 || !(PAGE..LIMIT).contains(&addr) {
+            return self.get(addr, dst, Permissions::ReadExecute);
+        }
+        let base = addr & !(LINE as u64 - 1);
+        let index = (base as usize / LINE) & (LINES - 1);
+        if self.instructions.tags[index] != base {
+            let block = self.query(addr);
+            if block.state != State::CodeStatic || block.permissions != Permissions::ReadExecute {
+                return self.get(addr, dst, Permissions::ReadExecute);
+            }
+            // LINE divides PAGE and all mappings start and end on pages.
+            // One mapping and permission check covers the entire line.
+            let page = base & !(PAGE - 1);
+            let bytes = &mut self.instructions.data[index];
+            if let Some(data) = self.pages.get(&page) {
+                let at = (base - page) as usize;
+                bytes.copy_from_slice(&data[at..at + LINE]);
+            } else {
+                bytes.fill(0);
+            }
+            self.instructions.tags[index] = base;
+            #[cfg(test)]
+            {
+                self.instructions.fills += 1;
+            }
+        }
+        let offset = (addr - base) as usize;
+        dst.copy_from_slice(&self.instructions.data[index][offset..offset + 4]);
+        Ok(())
     }
     fn write(&mut self, addr: u64, src: &[u8]) -> Result<()> {
         self.put(addr, src, false)
@@ -463,6 +520,92 @@ impl Memory for AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_repeated_loop_needs_only_one_static_lookup_per_line() {
+        let mut space = AddressSpace::new();
+        let block = (0..128u8).collect::<Vec<_>>();
+        space
+            .map_image(
+                PAGE,
+                &block,
+                PAGE,
+                State::CodeStatic,
+                Permissions::ReadExecute,
+            )
+            .unwrap();
+        let mut instruction = [0; 4];
+        for _ in 0..128 {
+            for address in (0..128).step_by(4) {
+                space
+                    .fetch(PAGE + address as u64, &mut instruction)
+                    .unwrap();
+                assert_eq!(instruction, block[address..address + 4]);
+            }
+        }
+        assert_eq!(space.instructions.fills, 2);
+        assert_eq!(space.allocated(), PAGE);
+    }
+
+    #[test]
+    fn replacing_or_removing_a_code_page_forgets_its_old_contents() {
+        let mut space = AddressSpace::new();
+        let mut out = [0; 4];
+        for byte in [0x33, 0x7a] {
+            space
+                .map_image(
+                    PAGE,
+                    &[byte; 4],
+                    PAGE,
+                    State::CodeStatic,
+                    Permissions::ReadExecute,
+                )
+                .unwrap();
+            space.fetch(PAGE, &mut out).unwrap();
+            assert_eq!(out, [byte; 4]);
+            assert_eq!(space.write(PAGE, &[1]), Err(Fault::Permission));
+            space.unmap(PAGE, PAGE, State::CodeStatic).unwrap();
+            assert_eq!(space.fetch(PAGE, &mut out), Err(Fault::Unmapped));
+        }
+        space
+            .map_image(PAGE, &[9; 4], PAGE, State::CodeStatic, Permissions::Read)
+            .unwrap();
+        assert_eq!(space.fetch(PAGE, &mut out), Err(Fault::Permission));
+        assert_eq!(space.instructions.fills, 2);
+    }
+
+    #[test]
+    fn unusual_reads_preserve_the_original_memory_checks() {
+        let mut space = AddressSpace::new();
+        space
+            .map(PAGE, PAGE, State::CodeStatic, Permissions::ReadExecute)
+            .unwrap();
+        let mut out = [0x55; 4];
+        for addr in [0, 4, PAGE - 4, PAGE * 2, LIMIT - 4, LIMIT, u64::MAX - 3] {
+            assert!(space.fetch(addr, &mut out).is_err());
+        }
+        assert_eq!(out, [0x55; 4]);
+        assert_eq!(space.fetch(PAGE * 2 - 3, &mut out), Err(Fault::Unmapped));
+        assert_eq!(space.fetch(PAGE * 2 - 4, &mut [0; 8]), Err(Fault::Unmapped));
+        space.fetch(PAGE * 2 - 4, &mut out).unwrap();
+        assert_eq!(out, [0; 4]);
+        assert_eq!(space.allocated(), 0);
+        assert_eq!(space.instructions.fills, 1);
+        space
+            .map_image(
+                2 * PAGE,
+                &[3; 4],
+                PAGE,
+                State::Shared,
+                Permissions::ReadExecute,
+            )
+            .unwrap();
+        space.fetch(2 * PAGE, &mut out).unwrap();
+        space.update_shared(2 * PAGE, &[4; 4]).unwrap();
+        space.fetch(2 * PAGE, &mut out).unwrap();
+        assert_eq!(out, [4; 4]);
+        assert_eq!(space.instructions.fills, 1);
+    }
+
     #[test]
     fn write_is_checked_before_any_page_changes() {
         let mut m = AddressSpace::new();
