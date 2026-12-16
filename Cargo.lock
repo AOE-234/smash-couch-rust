@@ -746,6 +746,7 @@ version = "0.1.0"
 dependencies = [
  "ryubing-color",
  "ryubing-dma",
+ "ryubing-index",
  "ryubing-shader-msl",
  "ryubing-texture",
 ]
@@ -795,6 +796,10 @@ dependencies = [
  "ryubing-twod",
  "thiserror",
 ]
+
+[[package]]
+name = "ryubing-index"
+version = "0.1.0"
 
 [[package]]
 name = "ryubing-ipc"

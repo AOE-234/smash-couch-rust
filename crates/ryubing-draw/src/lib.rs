@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Bounded Maxwell 3D non-indexed draw decoder.
+//! Bounded Maxwell 3D array and indexed draw decoder.
 //!
 //! Derived from the MIT-licensed Smash Couch 59.0.0 GPU code,
 //! Copyright (c) Ryujinx Team and Contributors.
@@ -21,7 +21,8 @@
 
 pub mod render;
 
-use std::collections::BTreeMap;
+use ryubing_index::{IndexBuffer, Topology as IndexTopology, method};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 const FIRST: u32 = 0x0d74;
@@ -97,6 +98,7 @@ pub enum Error {
     Missing(u32),
     Unsupported { offset: u32, value: u32 },
     Indexed(u32),
+    Index(ryubing_index::Error),
     Instanced(u32),
     InvalidSequence,
     InvalidTopology(u32),
@@ -120,7 +122,8 @@ impl fmt::Display for Error {
             Self::Unsupported { offset, value } => {
                 write!(f, "unsupported value {value:#x} at {offset:#x}")
             }
-            Self::Indexed(o) => write!(f, "indexed method {o:#x}"),
+            Self::Indexed(o) => write!(f, "unsupported inline index method {o:#x}"),
+            Self::Index(e) => e.fmt(f),
             Self::Instanced(o) => write!(f, "instanced method {o:#x}"),
             Self::InvalidSequence => f.write_str("invalid draw sequence"),
             Self::InvalidTopology(t) => write!(f, "unsupported topology {t:#x}"),
@@ -224,6 +227,7 @@ impl Registers {
 pub struct State {
     regs: Registers,
     pending: Option<Topology>,
+    indexed: bool,
     invalidated: bool,
 }
 
@@ -235,6 +239,8 @@ impl State {
         let mut state = Self::default();
         for key in [
             FIRST,
+            method::INDEX_FIRST,
+            RESTART_INDEX,
             FIRST_INSTANCE,
             BASE_VERTEX,
             RESTART_ARRAYS,
@@ -292,7 +298,7 @@ impl State {
         self.regs.0.get(&offset).copied()
     }
 
-    /// Emits only at DrawEnd or a complete packed first-instance array draw.
+    /// Emits only at DrawEnd or a complete packed first-instance draw.
     ///
     /// Failed writes are terminal for this stream. This prevents a rejected
     /// indexed or instanced operation from becoming an ordinary array draw.
@@ -316,14 +322,10 @@ impl State {
 
         let unsupported = Error::Unsupported { offset, value };
 
-        if (INDEX_BUFFER..INDEX_END).contains(&offset)
-            || matches!(offset, ELEMENT_U8 | ELEMENT_U16 | ELEMENT_U32)
-        {
-            // Writing IndexBufferCount selects indexed drawing even for zero.
+        if matches!(offset, ELEMENT_U8 | ELEMENT_U16 | ELEMENT_U32) {
             return Err(Error::Indexed(offset));
         }
-
-        if offset == PACKED_NEXT {
+        if offset == PACKED_NEXT || (0x17f0..INDEX_END).contains(&offset) {
             return Err(Error::Instanced(offset));
         }
 
@@ -369,11 +371,36 @@ impl State {
             }
             END => {
                 let topology = self.pending.take().ok_or(Error::InvalidSequence)?;
-                let first = self.regs.get(FIRST)?;
-                let count = self.regs.get(COUNT)?;
-
-                // DrawManager.DrawEnd does not interpret its argument.
-                Some(self.snapshot(topology, first, count)?)
+                // DrawManager consumes the indexed selection at DrawEnd.
+                if std::mem::take(&mut self.indexed) {
+                    let index_topology = match topology {
+                        Topology::Triangles => IndexTopology::Triangles,
+                        Topology::Strip => IndexTopology::TriangleStrip,
+                        Topology::Fan => return Err(Error::InvalidTopology(6)),
+                    };
+                    let buffer =
+                        IndexBuffer::from_registers(|o| self.read(o)).map_err(Error::Index)?;
+                    Some(self.index_snapshot(index_topology, buffer)?)
+                } else {
+                    let first = self.regs.get(FIRST)?;
+                    let count = self.regs.get(COUNT)?;
+                    Some(self.snapshot(topology, first, count, None)?)
+                }
+            }
+            INDEX_COUNT => {
+                // A zero count still selects indexed drawing. It must never
+                // make a later DrawEnd reuse the array count.
+                self.indexed = true;
+                None
+            }
+            method::PACKED_FIRST_32 | method::PACKED_FIRST_16 | method::PACKED_FIRST_8 => {
+                if self.pending.is_some() {
+                    return Err(Error::InvalidSequence);
+                }
+                let (buffer, topology) =
+                    IndexBuffer::from_packed_first(offset, value, |o| self.read(o))
+                        .map_err(Error::Index)?;
+                Some(self.index_snapshot(topology, buffer)?)
             }
             PACKED => {
                 if self.pending.is_some() {
@@ -384,17 +411,18 @@ impl State {
                 let topology = Topology::decode(value >> 28)?;
                 let first = value & 0xffff;
                 let count = (value >> 16) & 0xfff;
-                Some(self.snapshot(topology, first, count)?)
+                Some(self.snapshot(topology, first, count, None)?)
             }
             FIRST | COUNT if value > i32::MAX as u32 => {
                 return Err(unsupported);
             }
             FIRST_INSTANCE if value != 0 => return Err(Error::Instanced(offset)),
-            BASE_VERTEX | RESTART | RESTART_ARRAYS | OVERRIDE_ENABLE if value != 0 => {
+            RESTART if value > 1 => return Err(unsupported),
+            RESTART_ARRAYS | OVERRIDE_ENABLE if value != 0 => {
                 return Err(unsupported);
             }
             RENDER_CONDITION if value != 1 => return Err(unsupported),
-            RESTART_INDEX | OVERRIDE_TYPE => return Err(unsupported),
+            OVERRIDE_TYPE => return Err(unsupported),
             _ => None,
         };
 
@@ -402,12 +430,33 @@ impl State {
         Ok(draw)
     }
 
-    fn snapshot(&self, topology: Topology, first: u32, count: u32) -> Result<Draw, Error> {
-        let output_count = topology.output_count(first, count)?;
-
+    fn index_snapshot(&self, topology: IndexTopology, buffer: IndexBuffer) -> Result<Draw, Error> {
+        let primitive = match topology {
+            IndexTopology::Triangles => Topology::Triangles,
+            IndexTopology::TriangleStrip => Topology::Strip,
+        };
+        self.snapshot(
+            primitive,
+            buffer.first_index(),
+            buffer.source_index_count(),
+            Some((buffer, topology)),
+        )
+    }
+    fn snapshot(
+        &self,
+        topology: Topology,
+        first: u32,
+        count: u32,
+        indices: Option<(IndexBuffer, IndexTopology)>,
+    ) -> Result<Draw, Error> {
+        let output_count = match indices {
+            None => topology.output_count(first, count)?,
+            Some((buffer, topology)) => {
+                buffer.output_upper_bound(topology).map_err(Error::Index)?
+            }
+        };
         self.regs.require(FIRST_INSTANCE, 0)?;
         self.regs.require(RESTART_ARRAYS, 0)?;
-        self.regs.require(RESTART, 0)?;
         self.regs.require(OVERRIDE_ENABLE, 0)?;
         self.regs.require(RENDER_CONDITION, 1)?;
 
@@ -439,6 +488,7 @@ impl State {
             first,
             count,
             output_count,
+            indices,
             regs: self.regs.clone(),
         })
     }
@@ -453,6 +503,7 @@ pub struct Draw {
     first: u32,
     count: u32,
     output_count: u32,
+    indices: Option<(IndexBuffer, IndexTopology)>,
     regs: Registers,
 }
 
@@ -475,7 +526,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn decode(draw: &Draw, attribute: u32) -> Result<Self, Error> {
+    fn decode(draw: &Draw, attribute: u32, first: u32, last: u32) -> Result<Self, Error> {
         let regs = &draw.regs;
         let word = regs.get(ATTR + 4 * attribute)?;
 
@@ -526,7 +577,7 @@ impl Stream {
         }
 
         let stride = u64::from(stride);
-        let first_offset = u64::from(draw.first)
+        let first_offset = u64::from(first)
             .checked_mul(stride)
             .ok_or(Error::Overflow)?;
 
@@ -535,7 +586,7 @@ impl Stream {
             .and_then(|v| v.checked_add(u64::from(relative)))
             .ok_or(Error::Overflow)?;
 
-        let span = u64::from(draw.count - 1)
+        let span = u64::from(last - first)
             .checked_mul(stride)
             .ok_or(Error::Overflow)?;
 
@@ -596,6 +647,10 @@ impl Stream {
 }
 
 impl Draw {
+    pub fn index_buffer(&self) -> Option<IndexBuffer> {
+        self.indices.map(|(i, _)| i)
+    }
+    /// First source vertex for array draws, first index for indexed draws.
     pub fn first_vertex(&self) -> u32 {
         self.first
     }
@@ -604,13 +659,21 @@ impl Draw {
         self.count
     }
 
+    /// Maximum output count. Restart separators can shorten an indexed strip.
     pub fn vertex_count(&self) -> u32 {
         self.output_count
     }
 
     /// Original absolute vertex indices in independent triangle-list order.
     /// The snapshot constructor has checked all ranges and output sizes.
-    pub fn indices(&self) -> impl Iterator<Item = u32> + '_ {
+    /// Indexed draws fetch their indices from the guest in read_vertices.
+    pub fn array_indices(&self) -> Option<impl Iterator<Item = u32> + '_> {
+        if self.indices.is_some() {
+            return None;
+        }
+        Some(self.array_order())
+    }
+    fn array_order(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.output_count).map(move |i| {
             let triangle = i / 3;
             let corner = i % 3;
@@ -633,23 +696,43 @@ impl Draw {
         })
     }
 
-    /// Reads each requested source attribute once per source vertex.
-    ///
-    /// Both stream ranges are validated before the first memory callback.
-    /// With neither input requested, no attribute or vertex-buffer descriptor
-    /// is consulted and the callback is never invoked.
+    /// All referenced buffer ranges are checked before the first vertex
+    /// fetch. The index range is read separately, including for shaders
+    /// with no inputs, since restart markers can change the output count.
     pub fn read_vertices(
         &self,
         needs_position: bool,
         needs_color: bool,
         mut read: impl FnMut(u64, &mut [u8]) -> bool,
     ) -> Result<Vec<Vertex>, Error> {
+        let indexed = match self.indices {
+            Some((indices, mode)) => Some(
+                indices
+                    .decode_buffered(mode, &mut read)
+                    .map_err(Error::Index)?,
+            ),
+            None => None,
+        };
+        let (first, last, output_len) = if let Some(ids) = &indexed {
+            let (Some(first), Some(last)) = (ids.iter().min(), ids.iter().max()) else {
+                return Ok(Vec::new());
+            };
+            (*first, *last, ids.len())
+        } else {
+            (
+                self.first,
+                self.first
+                    .checked_add(self.count - 1)
+                    .ok_or(Error::Overflow)?,
+                self.output_count as usize,
+            )
+        };
         let position = needs_position
-            .then(|| Stream::decode(self, 0))
+            .then(|| Stream::decode(self, 0, first, last))
             .transpose()?;
-        let color = needs_color.then(|| Stream::decode(self, 1)).transpose()?;
-
-        let output_len = usize::try_from(self.output_count).map_err(|_| Error::Overflow)?;
+        let color = needs_color
+            .then(|| Stream::decode(self, 1, first, last))
+            .transpose()?;
         let mut output = Vec::new();
         output
             .try_reserve_exact(output_len)
@@ -665,6 +748,30 @@ impl Draw {
             return Ok(output);
         }
 
+        if let Some(ids) = indexed {
+            // Cache only vertices referenced by this immutable draw. A sparse
+            // high vertex number must never size an allocation on its own.
+            let mut cache = HashMap::<u32, Vertex>::new();
+            cache
+                .try_reserve(ids.len().min(self.count as usize))
+                .map_err(|_| Error::Allocation)?;
+            for id in ids {
+                if let Some(v) = cache.get(&id) {
+                    output.push(*v);
+                    continue;
+                }
+                let mut vertex = empty;
+                if let Some(stream) = position {
+                    vertex.position = stream.fetch(id - first, id, &mut read)?;
+                }
+                if let Some(stream) = color {
+                    vertex.color = stream.fetch(id - first, id, &mut read)?;
+                }
+                output.push(vertex);
+                cache.insert(id, vertex);
+            }
+            return Ok(output);
+        }
         let mut first = empty;
         let mut previous_two = empty;
         let mut previous = empty;
@@ -807,7 +914,7 @@ mod tests {
 
         assert_eq!(draw.vertex_shader, 0x2_0000_0020);
         assert_eq!(draw.fragment_shader, 0x2_0000_0240);
-        assert_eq!(draw.indices().collect::<Vec<_>>(), [7, 8, 9]);
+        assert_eq!(draw.array_indices().unwrap().collect::<Vec<_>>(), [7, 8, 9]);
         assert_eq!(state.read(0x0d74), Some(7));
         assert_eq!(state.read(0x1618), Some(4));
 
@@ -829,7 +936,10 @@ mod tests {
 
         put(&mut state, 0x1618, 4);
         let draw = state.write(0x1614, 0).unwrap().unwrap();
-        assert_eq!(draw.indices().collect::<Vec<_>>(), [9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            draw.array_indices().unwrap().collect::<Vec<_>>(),
+            [9, 10, 11, 12, 13, 14]
+        );
     }
 
     #[test]
@@ -839,11 +949,11 @@ mod tests {
         let fan = packed(&mut state, 0x6005_000a);
 
         assert_eq!(
-            strip.indices().collect::<Vec<_>>(),
+            strip.array_indices().unwrap().collect::<Vec<_>>(),
             [10, 11, 12, 12, 11, 13, 12, 13, 14]
         );
         assert_eq!(
-            fan.indices().collect::<Vec<_>>(),
+            fan.array_indices().unwrap().collect::<Vec<_>>(),
             [10, 11, 12, 10, 12, 13, 10, 13, 14]
         );
 
@@ -1022,8 +1132,8 @@ mod tests {
             (0x1304, 0),
             (0x15e8, 0),
             (0x15f0, 0),
-            (0x17c8, 0),
-            (0x17e0, 0),
+            (0x17f0, 0),
+            (0x17f4, 0),
             (0x17e4, 0x4003_0000),
             (0x17f8, 0),
             (0x1218, 0x4003_0000),
@@ -1036,7 +1146,7 @@ mod tests {
             (0x1948, 1),
             (0x1558, 0),
             (0x0de8, 1),
-            (0x1644, 1),
+            (0x1644, 2),
             (0x2000, 1),
             (0x2080, 1),
             (0x2100, 1),
@@ -1051,6 +1161,149 @@ mod tests {
                 Err(Error::Invalidated)
             ));
         }
+    }
+
+    fn indexed(end: u32) -> State {
+        let mut s = ready();
+        for (k, v) in [
+            (BASE_VERTEX, 0),
+            (method::ADDRESS_HIGH, 0),
+            (method::ADDRESS_LOW, 0x3000),
+            (method::END_HIGH, 0),
+            (method::END_LOW, end),
+            (method::INDEX_TYPE, 0),
+            (method::INDEX_FIRST, 0),
+            (ATTR, 0x3a40_0000),
+        ] {
+            put(&mut s, k, v);
+        }
+        buffer(&mut s, 4, 0x5000, 0x500f);
+        s
+    }
+    #[test]
+    fn sparse_and_repeated_indices_fetch_only_referenced_vertices() {
+        let mut s = indexed(0x3006);
+        put(&mut s, BASE_VERTEX, (-5i32) as u32);
+        put(&mut s, method::INDEX_FIRST, 1);
+        put(&mut s, BEGIN, 4);
+        put(&mut s, INDEX_COUNT, 6);
+        let job = s.write(END, 0).unwrap().unwrap();
+        put(&mut s, BASE_VERTEX, 500);
+        assert!(job.array_indices().is_none());
+        assert_eq!(job.index_buffer().unwrap().first_index(), 1);
+        let mut reads = vec![];
+        let vs = job
+            .read_vertices(true, false, |at, b| {
+                reads.push((at, b.len()));
+                match at {
+                    0x3001 => b.copy_from_slice(&[8, 5, 7, 7, 5, 8]),
+                    0x5000 | 0x5008 | 0x500c => {
+                        b.copy_from_slice(&(((at - 0x5000) / 4) as f32).to_le_bytes())
+                    }
+                    _ => panic!("unexpected read at {at:#x}"),
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(reads, [(0x3001, 6), (0x500c, 4), (0x5000, 4), (0x5008, 4)]);
+        assert_eq!(
+            vs.iter().map(|v| v.position[0]).collect::<Vec<_>>(),
+            [3., 0., 2., 2., 0., 3.]
+        );
+    }
+
+    #[test]
+    fn strip_restart_keeps_winding_and_suppresses_incomplete_draws() {
+        let mut s = indexed(0x3008);
+        put(&mut s, RESTART, 1);
+        put(&mut s, RESTART_INDEX, 255);
+        put(&mut s, INDEX_COUNT, 9);
+        put(&mut s, BEGIN, 5);
+        let draw = s.write(END, 0).unwrap().unwrap();
+        let mut reads = 0;
+        let vs = draw
+            .read_vertices(true, false, |at, b| {
+                if at == 0x3000 {
+                    b.copy_from_slice(&[0, 1, 2, 3, 255, 3, 1, 0, 255]);
+                } else {
+                    reads += 1;
+                    b.copy_from_slice(&(((at - 0x5000) / 4) as f32).to_le_bytes());
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(reads, 4);
+        assert_eq!(
+            vs.iter().map(|v| v.position[0]).collect::<Vec<_>>(),
+            [0., 1., 2., 2., 1., 3., 3., 1., 0.]
+        );
+        let empty = draw
+            .read_vertices(false, false, |addr, b| {
+                assert_eq!(addr, 0x3000);
+                b.fill(255);
+                true
+            })
+            .unwrap();
+        assert!(empty.is_empty());
+        assert!(draw.read_vertices(false, false, |_, _| false).is_err());
+    }
+
+    #[test]
+    fn packed_draw_does_not_consume_an_ordinary_index_selection() {
+        let mut s = indexed(0x3009);
+        put(&mut s, INDEX_COUNT, 6);
+        put(&mut s, method::INDEX_FIRST, 2);
+        let packed = s
+            .write(method::PACKED_FIRST_8, 0x4003_0001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(packed.vertex_count(), 3);
+        assert_eq!(packed.index_buffer().unwrap().first_index(), 1);
+        put(&mut s, BEGIN, 4);
+        let normal = s.write(END, 0).unwrap().unwrap();
+        assert_eq!(normal.vertex_count(), 6);
+        assert_eq!(normal.index_buffer().unwrap().first_index(), 2);
+        put(&mut s, FIRST, 7);
+        put(&mut s, COUNT, 3);
+        put(&mut s, BEGIN, 4);
+        let array = s.write(END, 0).unwrap().unwrap();
+        assert!(array.index_buffer().is_none());
+        assert_eq!(
+            array.array_indices().unwrap().collect::<Vec<_>>(),
+            [7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn invalid_index_ranges_are_never_reinterpreted_as_array_draws() {
+        for n in [0, 2, 6] {
+            let mut s = indexed(0x3002);
+            put(&mut s, FIRST, 0);
+            put(&mut s, COUNT, 3);
+            put(&mut s, INDEX_COUNT, n);
+            put(&mut s, BEGIN, 4);
+            assert!(matches!(s.write(END, 0), Err(Error::Index(_))));
+            assert_eq!(
+                s.write(PACKED, 0x4003_0000).unwrap_err(),
+                Error::Invalidated
+            );
+        }
+        let mut s = indexed(0x3002);
+        let job = s
+            .write(method::PACKED_FIRST_8, 0x4003_0000)
+            .unwrap()
+            .unwrap();
+        let mut calls = 0;
+        assert!(matches!(
+            job.read_vertices(true, false, |addr, out| {
+                assert_eq!(addr, 0x3000);
+                calls += 1;
+                out.copy_from_slice(&[0, 1, 255]);
+                true
+            }),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert_eq!(calls, 1);
     }
 
     #[test]

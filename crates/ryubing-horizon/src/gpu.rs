@@ -728,6 +728,15 @@ mod tests {
     }
     #[test]
     fn real_fifo_registers_fetch_checked_shaders_vertices_and_tiled_pixels() {
+        render_triangle(false);
+    }
+
+    #[test]
+    fn indexed_fifo_draw_uses_the_bound_table_to_reorder_real_vertices() {
+        render_triangle(true);
+    }
+
+    fn render_triangle(indexed: bool) {
         let (mut memory, driver, base) = mapped_fixture(5 * PAGE);
         let target = base + 4 * PAGE;
         let vb = base + 3 * PAGE;
@@ -756,7 +765,14 @@ mod tests {
         let verts: [f32; 18] = [
             -1., -1., 1., 0., 0., 1., 1., -1., 0., 1., 0., 1., 0., 1., 0., 0., 1., 1.,
         ];
-        let bytes: Vec<_> = verts.into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut bytes: Vec<_> = verts.into_iter().flat_map(f32::to_le_bytes).collect();
+        let ib = vb + 0x100;
+        if indexed {
+            // Rotate the physical order. Only [2,0,1] reconstructs the
+            // original positions and colors used by the recording backend.
+            bytes.rotate_left(24);
+            memory.write(4 * PAGE + 0x100, &[0xff, 3, 1, 2]).unwrap();
+        }
         memory.write(4 * PAGE, &bytes).unwrap();
         // The marker is padding, outside the visible rows of the first GOB.
         memory.write(5 * PAGE + 512, &[0xab; 4]).unwrap();
@@ -787,11 +803,24 @@ mod tests {
             (0x1c0c, 0),
             (0x1f00, ((vb + 71) >> 32) as u32),
             (0x1f04, (vb + 71) as u32),
-            (0x1618, 4),
-            (0xd74, 0),
-            (0xd78, 3),
-            (0x1614, 0),
-        ] {
+        ]
+        .into_iter()
+        .chain(if indexed {
+            vec![
+                (0x17c8, (ib >> 32) as u32),
+                (0x17cc, ib as u32),
+                (0x17d0, ((ib + 3) >> 32) as u32),
+                (0x17d4, (ib + 3) as u32),
+                (0x17d8, 0),
+                (0x17dc, 1),
+                (0x1434, u32::MAX),
+                (0x1618, 4),
+                (0x17e0, 3),
+                (0x1614, 0),
+            ]
+        } else {
+            vec![(0x1618, 4), (0xd74, 0), (0xd78, 3), (0x1614, 0)]
+        }) {
             words.extend_from_slice(&((1u32 << 29) | (1 << 16) | (reg >> 2)).to_le_bytes());
             words.extend_from_slice(&value.to_le_bytes());
         }

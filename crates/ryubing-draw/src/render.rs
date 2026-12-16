@@ -150,10 +150,11 @@ impl Cache {
                 },
             )
             .map_err(|_| "The vertex data could not be read.")?;
-        if vertices.is_empty()
-            || vertices.len() > MAX_OUTPUT_VERTICES as usize
-            || !vertices.len().is_multiple_of(3)
-        {
+        if vertices.is_empty() && draw.index_buffer().is_some() {
+            // A strip containing only restarts or incomplete runs is a no-op.
+            return Ok(());
+        }
+        if vertices.len() > MAX_OUTPUT_VERTICES as usize || !vertices.len().is_multiple_of(3) {
             return Err("Incomplete triangle data.");
         }
         let pass = Pass {
