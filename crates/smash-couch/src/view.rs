@@ -31,10 +31,7 @@ pub fn help(d: &Desktop, page: Page) {
             "What are these three files?",
             "Use only files you already have from your own Switch.\n\n1. The full game ends in .xci or .nsp. Leave it where it is. Reconnect its drive each time you play.\n\n2. The file named prod.keys belongs to your Switch. Keep it private.\n\n3. Firmware is the Switch system software. Keep it in its original ZIP.\n\nThe app copies the last two items into a new folder on this Mac. Nothing is uploaded. You can skip this and try your controllers now.",
         ),
-        Page::Lobby | Page::Playing => (
-            "How to connect a controller",
-            "1. Plug in the controller with a data cable, or open Bluetooth settings and put the controller in pairing mode.\n\n2. Select its name on your Mac and return to this window.\n\n3. Press A or any of the four front buttons. On PlayStation, try the cross button. Each person gets a card here.\n\nFor an original left Joy-Con, connect the right half too. For a Switch 2 controller, choose Find Switch 2 and allow Bluetooth. Hold L and R before joining to use two Joy-Con 2 together.\n\nChoose Test to try buttons, sticks and triggers.\n\nA controller appearing here does not guarantee it will work in a game.",
-        ),
+        Page::Lobby | Page::Playing | Page::Connect(_) => return,
         Page::Home => (
             "About this preview",
             "This is a new version of Smash Couch for Mac. It is still being built and has not been play-tested.\n\nYou can explore the controller screen without choosing any files. This version keeps its own settings separate from previous versions.\n\nKeep your original app if you want to play. Your old saves are left alone.",
@@ -48,7 +45,7 @@ pub fn draw(d: &Desktop, m: &App) {
     let v = &mut root;
     v.label([34., 21., 154., 23.], "SMASH  COUCH", 15., 0.48, ACCENT);
     v.label([187., 23., 175., 22.], "RUST PREVIEW", 12., 0.27, MUTED);
-    if m.working.is_none() && m.page != Page::Playing {
+    if m.working.is_none() && !matches!(m.page, Page::Playing | Page::Connect(_)) {
         if m.page == Page::Lobby && m.test.is_none() {
             v.button(
                 [558., 13., 123., 35.],
@@ -62,7 +59,17 @@ pub fn draw(d: &Desktop, m: &App) {
                 true,
             );
         }
-        v.button([682., 13., 150., 35.], "How this works", HELP, false, true);
+        v.button(
+            [682., 13., 150., 35.],
+            if m.page == Page::Lobby && m.test.is_none() {
+                "Pairing help"
+            } else {
+                "How this works"
+            },
+            HELP,
+            false,
+            true,
+        );
     }
     if let Some(label) = m.working {
         v.label([39., 160., 782., 58.], "Just a moment", 35., 0.45, INK);
@@ -77,6 +84,7 @@ pub fn draw(d: &Desktop, m: &App) {
     } else {
         match m.page {
             Page::Home => home(v, m),
+            Page::Connect(guide) => guide.show(v),
             Page::Files => files(v, m),
             Page::Lobby => lobby(v, m),
             Page::Playing => playing(v, m),
@@ -289,8 +297,7 @@ fn lobby(v: &mut Form, m: &App) {
     } else if let Some(desc) = m.scan.as_ref() {
         desc.clone()
     } else if s.joined_count == 0 {
-        "Plug one in or choose Bluetooth settings. Try A on Xbox or Switch, or ✕ on PlayStation."
-            .into()
+        "Plug one in or choose Pairing help. Try A on Xbox or Switch, or ✕ on PlayStation.".into()
     } else {
         "Choose Test on your card to try every button. Choose Edit to change your name.".into()
     };

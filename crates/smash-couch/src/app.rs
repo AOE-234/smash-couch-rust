@@ -1,5 +1,6 @@
 //! Keep the macOS event loop responsive while a worker validates files.
 //! Only the main thread touches AppKit, the controller adapter or the lobby.
+use crate::connect::{self, Guide};
 use crate::view;
 use couch_input::{Action, ButtonCheck, Controller, Lobby, LobbyTone, SLOT_COUNT, Scene};
 use couch_mac::{Controllers, Sounds};
@@ -16,6 +17,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Home,
+    Connect(Guide),
     Files,
     Lobby,
     Playing,
@@ -198,7 +200,7 @@ impl App {
     fn goto(&mut self, page: Page) {
         self.test = None;
         self.new_press = false;
-        if page != Page::Lobby {
+        if !matches!(page, Page::Lobby | Page::Connect(_)) {
             self.hardware.stop_search();
             self.scan = None;
         }
@@ -439,7 +441,36 @@ impl App {
             }
             return;
         }
+        let tag = if let Page::Connect(current) = self.page {
+            match tag {
+                connect::FIRST..=connect::LAST => {
+                    if let Some(guide) = Guide::from_action(tag) {
+                        self.goto(Page::Connect(guide));
+                    }
+                    return;
+                }
+                CONTROLLERS | ESCAPE => {
+                    self.goto(Page::Lobby);
+                    return;
+                }
+                RETURN | PAIR | SWITCH_TWO => {
+                    self.goto(Page::Lobby);
+                    let action = current.action();
+                    if action == SWITCH_TWO && self.hardware.bluetooth_status().is_some() {
+                        self.tell(
+                            "Still looking. Hold the small sync button until the lights move.",
+                        );
+                        return;
+                    }
+                    action
+                }
+                _ => return,
+            }
+        } else {
+            tag
+        };
         match tag {
+            HELP if self.page == Page::Lobby => self.goto(Page::Connect(Guide::FIRST)),
             HOME | ESCAPE => self.goto(Page::Home),
             RETURN => match self.page {
                 Page::Home => self.goto(Page::Lobby),
