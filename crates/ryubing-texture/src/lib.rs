@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! CPU layout and packed pixel conversions for Metal staging buffers.
 
+pub mod bc;
 pub mod pixel;
 
 /// Layout shared by display capture and Metal conversion. A scanout
