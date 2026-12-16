@@ -1,0 +1,16 @@
+/target/
+**/target/
+.DS_Store
+*.app/
+*.dSYM/
+*.zip
+*.nsp
+*.nca
+*.xci
+*.keys
+*.p12
+*.pem
+*.log
+.env*
+/dist/
+/profile/
