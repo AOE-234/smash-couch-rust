@@ -103,13 +103,59 @@ fn decode_le(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buffer)
 }
 
+struct Lanes<'a, M: ?Sized>(&'a mut M);
+impl<M: Memory + ?Sized> ryubing_cpu_transfers::Memory for Lanes<'_, M> {
+    type Fault = Outcome<M::Error>;
+    fn read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Self::Fault> {
+        read(self.0, address, bytes, Access::Read)
+    }
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Self::Fault> {
+        write(self.0, address, bytes)
+    }
+}
+
 impl Cpu {
     pub(super) fn transfer<M: Memory + ?Sized>(
         &mut self,
         memory: &mut M,
         op: u32,
     ) -> Result<bool, Outcome<M::Error>> {
+        use ryubing_cpu_transfers::Error as LaneError;
+        // Route vector forms and exclusive loads/stores before the scalar decoder.
+        // Multi-register transfers retain their precise address and fault kind.
+        match ryubing_cpu_transfers::execute(
+            op,
+            self.pc,
+            &mut self.x,
+            &mut self.sp,
+            &mut self.vectors,
+            &mut Lanes(memory),
+        ) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(LaneError::Memory(fault)) => return Err(fault),
+            Err(
+                LaneError::Misaligned { address, bytes }
+                | LaneError::AddressOverflow { address, bytes },
+            ) => {
+                let literal = (op >> 24) & 0x3f == 0x1c;
+                let access = if literal || op & (1 << 22) != 0 {
+                    Access::Read
+                } else {
+                    Access::Write
+                };
+                return Err(Outcome::AddressFault {
+                    address,
+                    access,
+                    size: bytes,
+                });
+            }
+            Err(LaneError::InvalidEncoding(_) | LaneError::UnsupportedAtomic(_)) => {
+                return Ok(false);
+            }
+        }
         // LDR literal and LDRSW literal. Exclude SIMD forms.
+
         if op & 0x3f00_0000 == 0x1800_0000 {
             let opc = op >> 30;
 

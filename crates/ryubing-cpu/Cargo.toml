@@ -12,3 +12,4 @@ name = "ryubing_cpu"
 path = "src/lib.rs"
 
 [dependencies]
+ryubing-cpu-transfers = { path = "../ryubing-cpu-transfers" }

@@ -12,6 +12,7 @@ mod memory;
 mod tests;
 
 pub use memory::Memory;
+pub use ryubing_cpu_transfers::VecState;
 
 /// Architectural condition flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,13 +97,14 @@ pub enum Outcome<E> {
     },
 }
 
-/// AArch64 integer state. Register 31 is decoded as SP or ZR per opcode.
+/// AArch64 register state. Register 31 is decoded as SP or ZR per opcode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
     pub pc: u64,
     pub nzcv: Nzcv,
+    pub vectors: VecState,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
     pub tpidr2_el0: u64,

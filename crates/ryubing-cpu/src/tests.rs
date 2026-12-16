@@ -617,7 +617,7 @@ fn invalid_encodings_leave_cpu_unchanged() {
         0x1380_8000, // EXTR W with shift >= 32.
         0x0b20_1400, // Extended ADD shift greater than four.
         0x1ac0_4000, // Unsupported CRC operation.
-        0xd503_3fbf, // Unsupported DMB.
+        0xd503_30ff, // Reserved barrier operation.
     ];
 
     for op in invalid {
@@ -688,4 +688,30 @@ fn exhaustive_logical_immediate_fields_are_fallible() {
             }
         }
     }
+}
+
+#[test]
+fn one_cpu_uses_the_same_memory_for_scalar_vector_and_exclusive_transfers() {
+    let mut cpu = Cpu::new();
+    let mut ram = Ram::new();
+    cpu.x[1] = 64;
+    let payload = [0x37u8; 16];
+    ram.bytes[64..80].copy_from_slice(&payload);
+    for (pc, op) in [
+        (0, 0x3dc0_0020),
+        (4, 0xc85f_7c22),
+        (8, 0xd503_3fbf),
+        (12, 0xd503_3f5f),
+    ] {
+        ram.instruction(pc, op);
+    }
+    assert_eq!(cpu.step(&mut ram), Outcome::Continue);
+    assert_eq!(cpu.vectors.v[0], u128::from_le_bytes(payload));
+    assert_eq!(cpu.step(&mut ram), Outcome::Continue);
+    assert_eq!(cpu.x[2], u64::from_le_bytes([0x37; 8]));
+    assert!(cpu.vectors.has_exclusive());
+    assert_eq!(cpu.step(&mut ram), Outcome::Continue);
+    assert!(cpu.vectors.has_exclusive());
+    assert_eq!(cpu.step(&mut ram), Outcome::Continue);
+    assert!(!cpu.vectors.has_exclusive());
 }

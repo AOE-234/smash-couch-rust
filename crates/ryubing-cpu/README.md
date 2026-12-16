@@ -1,7 +1,6 @@
 # ryubing-cpu
 
-A dependency-free, safe Rust 2024 interpreter for a subset of AArch64
-integer instructions, ported from the Ryubing ARMeilleure
+A safe Rust 2024 interpreter for a subset of AArch64 instructions, ported from the Ryubing ARMeilleure
 C# source.
 
 The implementation translates decoder patterns and execution semantics
@@ -69,8 +68,13 @@ Aliases are handled through their underlying encodings.
 
 ## Missing and intentionally restricted behavior
 
-No AArch32, floating point, SIMD, crypto, CRC, exclusive accesses,
-atomics, privileged registers, cache maintenance, general hints,
+The interpreter supports ordered and exclusive memory operations, common
+SIMD loads and stores, register access for thread state and the system
+counter, and ordering barriers on a single serialized CPU. The guest
+scheduler clears exclusives on a context switch.
+
+Missing features include AArch32, full floating point and SIMD arithmetic,
+crypto, CRC, LSE atomics, privileged registers, cache maintenance, general hints,
 prefetch operations, MMU, exception vectors, OS services or timing model.
 
 Unsupported and reserved encodings return InvalidOpcode.

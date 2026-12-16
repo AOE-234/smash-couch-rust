@@ -77,6 +77,7 @@ pub struct Process {
     stack_size: u64,
     counter: u64,
     next: usize,
+    previous: Option<usize>,
     exited: bool,
 }
 impl Process {
@@ -181,6 +182,7 @@ impl Process {
             stack_size,
             counter: 0,
             next: 0,
+            previous: None,
             exited: false,
         };
         let handle = this.create_thread(pc, 0, STACK_TOP, priority, core)?;
@@ -273,7 +275,15 @@ impl Process {
                     .map(Run::WaitingUntil)
                     .ok_or(Error::Stalled);
             };
+            // A host budget boundary alone is not a guest context switch.
+            // Keep the reservation when the same guest thread resumes.
+            if let Some(old) = self.previous.replace(index)
+                && old != index
+            {
+                self.threads[old].cpu.vectors.clear_exclusive();
+            }
             self.next = (index + 1) % n;
+
             self.threads[index].cpu.counter = self.counter;
             for _ in 0..left.min(QUANTUM) {
                 left -= 1;
