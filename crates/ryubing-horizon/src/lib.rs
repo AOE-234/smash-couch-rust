@@ -14,6 +14,14 @@ use ryubing_cpu::{Cpu, Outcome};
 use ryubing_loader::{Kind, ProcessImage};
 use service::{Object, Services};
 
+/// The identity of both active playback sources. Changing either source
+/// makes the Mac driver discard queued samples from the prior session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundStream {
+    direct: Option<(ryubing_audio_out::SessionId, u64)>,
+    renderer: Option<u64>,
+}
+
 pub const COUNTER_HZ: u64 = 19_200_000;
 pub const HID_SIZE: usize = 0x40000;
 const CODE: u64 = 0x0850_0000;
@@ -355,6 +363,9 @@ impl Process {
             return Ok(Run::Exited);
         }
         self.advance_clock(counter);
+        if self.services.render_audio(self.counter)? {
+            self.poll_waits();
+        }
         let mut left = budget;
         while left > 0 {
             for t in &mut self.threads {
@@ -387,6 +398,7 @@ impl Process {
                         }
                         _ => None,
                     })
+                    .chain(self.services.audio_deadline())
                     .min()
                     .map(Run::WaitingUntil)
                     .ok_or(Error::Stalled);

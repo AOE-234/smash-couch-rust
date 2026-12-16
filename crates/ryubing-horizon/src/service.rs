@@ -39,6 +39,7 @@ pub(super) enum Service {
     Display(vi::Service),
     Video,
     RendererManager,
+    AudioRenderer(u64),
     AudioDevice(renderer::Device),
     AudioManager,
     Audio(audio::SessionId),
@@ -254,6 +255,7 @@ impl Services {
                 });
             }
             Service::Save(endpoint) => self.close_save(objects, endpoint),
+            Service::AudioRenderer(id) => self.renderer.close_session(id),
             Service::Audio(id) => {
                 if let Some(a) = &mut self.sound {
                     let _ = a.close(id);
@@ -401,7 +403,9 @@ impl Services {
             Service::HidResource => return Err(Error::Service("controller memory", cmd)),
             Service::Application(s) => self.application(s, call)?,
             Service::Display(s) => self.display(s, call)?,
+            Service::RendererManager if cmd == 0 => self.renderer.open(call, objects)?,
             Service::RendererManager => self.renderer.manage(call)?,
+            Service::AudioRenderer(id) => self.renderer.command(id, call)?,
             Service::AudioDevice(dev) => self.renderer.device(dev, call)?,
             Service::AudioManager | Service::Audio(_) => self.sound(service, call)?,
         };

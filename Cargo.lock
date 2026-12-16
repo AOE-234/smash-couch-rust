@@ -775,6 +775,7 @@ dependencies = [
  "ryubing-audio",
  "ryubing-audio-config",
  "ryubing-audio-out",
+ "ryubing-audio-renderer",
  "ryubing-clock",
  "ryubing-color",
  "ryubing-cpu",

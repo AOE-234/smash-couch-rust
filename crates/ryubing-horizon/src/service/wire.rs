@@ -51,6 +51,7 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
     }
     let valid = match (service, cmd) {
         (Some(FileSystem), 1) => pid && copies.is_empty(),
+        (Some(RendererManager), 0) => pid && matches!(copies, [_, CURRENT_PROCESS]),
         (Some(Video), 3) => matches!(copies, [CURRENT_PROCESS, _]) && !pid,
         (Some(Application(am::ROOT)), 0) | (Some(AudioManager), 1 | 3) => {
             pid && copies == [CURRENT_PROCESS]
@@ -94,7 +95,9 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(Display(vi::Service::ApplicationDisplay)), 1000 | 2020) => {
             inputs == 0 && outputs == 1
         }
-        (Some(s @ (RendererManager | AudioDevice(_))), _) => renderer::descriptors(s, cmd, d),
+        (Some(s @ (RendererManager | AudioRenderer(_) | AudioDevice(_))), _) => {
+            renderer::descriptors(s, cmd, d)
+        }
         (Some(AudioManager | Audio(_)), _) => inputs <= 1 && outputs <= 1, // Exact layout in sound.rs.
         (Some(Application(_)), 10) => inputs <= 1 && outputs == 0,
         (Some(Application(_)), 11) => inputs == 0 && outputs <= 1,
@@ -133,6 +136,9 @@ impl Services {
             (Some(Video), 2 | 3) => 4,
             (Some(Application(s)), _) => self.applet.inline_size(s, cmd),
             (Some(Display(s)), _) => display_size(s, cmd),
+            (Some(RendererManager), 0) => 72,
+            (Some(AudioRenderer(_)), 8 | 12) => 4,
+            (Some(AudioRenderer(_)), 0..=13) => 0,
             (Some(RendererManager), 1) => 0x34,
             (Some(RendererManager), 2) => 8,
             (Some(RendererManager), 4) => 16,
@@ -158,11 +164,12 @@ impl Services {
             | (Some(LocalUser(user::Service::Account)), 5)
             | (Some(Manager), 1)
             | (Some(Hid), 0)
-            | (Some(RendererManager), 2 | 4)
+            | (Some(RendererManager), 0 | 2 | 4)
             | (Some(AudioManager), 1 | 3)
             | (Some(Display(vi::Service::Root)), 0)
             | (Some(Display(vi::Service::ApplicationDisplay)), 100 | 103) => Some(false),
             (Some(HidResource), 0)
+            | (Some(AudioRenderer(_)), 7)
             | (Some(AudioDevice(_)), 4 | 11 | 12)
             | (Some(Audio(_)), 4)
             | (Some(Display(vi::Service::ApplicationDisplay)), 5202)

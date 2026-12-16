@@ -2,6 +2,7 @@
 //!
 //! Volume preferences belong to an applet resource ID. The virtual device
 //! names never become host device selectors or file paths.
+mod session;
 use super::*;
 use audio::ResultCode;
 use ryubing_audio_config as config;
@@ -27,6 +28,9 @@ pub(crate) struct Device {
 
 #[derive(Default)]
 pub(super) struct Renderer {
+    session: Option<session::Session>,
+    serial: u64,
+    released: Option<(u64, u64)>,
     volumes: BTreeMap<u64, [f32; DEVICES.len()]>,
     // Ryubing exposes three separate events, neither pre-signaled nor
     // signaled by a volume change. This driver has one fixed output route.
@@ -71,6 +75,7 @@ fn buffers(d: &Descriptors, inputs: usize, outputs: usize, auto: bool) -> bool {
 
 pub(super) fn descriptors(service: Service, cmd: u32, d: &Descriptors) -> bool {
     match (service, cmd) {
+        (Service::AudioRenderer(_), 4 | 10) => buffers(d, 1, 2, cmd == 10),
         (Service::AudioDevice(_), 0 | 3 | 6 | 10 | 13 | 14) => {
             buffers(d, 0, 1, matches!(cmd, 6 | 10))
         }
@@ -295,6 +300,311 @@ mod tests {
         assert_eq!(r.result, 0);
         u32::from_le_bytes(r.data.try_into().unwrap())
     }
+    const WORK: u64 = 0x10_0000;
+    const LENGTH: u64 = 0x10_000;
+    const SOUND: u64 = 4 * PAGE;
+    const STEP: u64 = crate::COUNTER_HZ / 200;
+    fn command(id: u32) -> Command {
+        Command {
+            command_id: id,
+            ..Default::default()
+        }
+    }
+
+    impl Client {
+        fn transfer(&mut self) -> u32 {
+            self.mem
+                .map(WORK, LENGTH, State::Heap, Permissions::None)
+                .unwrap();
+            self.mem
+                .map(SOUND, PAGE, State::Heap, Permissions::ReadWrite)
+                .unwrap();
+            self.ids
+                .insert(Object::Transfer {
+                    start: WORK,
+                    size: LENGTH,
+                })
+                .unwrap()
+        }
+        fn open(&mut self, transfer: u32, provided: u64) -> Result<Response> {
+            let words = [
+                48_000,
+                240,
+                2,
+                0,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x3656_4552,
+                0_u32,
+            ];
+            let mut data: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            data.extend_from_slice(&provided.to_le_bytes());
+            data.extend_from_slice(&11_u64.to_le_bytes());
+            self.call(
+                self.manager,
+                Command {
+                    data,
+                    descriptors: Descriptors {
+                        handles: Some(Wire {
+                            pid: Some(1),
+                            copy: vec![transfer, CURRENT_PROCESS],
+                            moved: vec![],
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                0,
+            )
+        }
+        fn open_ok(&mut self, transfer: u32) -> u32 {
+            let r = self.open(transfer, LENGTH).unwrap();
+            assert_eq!(r.result, 0);
+            r.descriptors.handles.unwrap().moved[0]
+        }
+        fn update(&mut self, handle: u32, auto: bool, capacity: u64) -> Result<Response> {
+            let mut d = Descriptors {
+                send: vec![B {
+                    address: PAGE,
+                    size: PAGE,
+                    ..Default::default()
+                }],
+                receive: vec![
+                    B {
+                        address: 2 * PAGE,
+                        size: capacity,
+                        ..Default::default()
+                    },
+                    B::default(),
+                ],
+                ..Default::default()
+            };
+            let mut sizes = vec![];
+            if auto {
+                d.statics = vec![Default::default()];
+                d.receive_list = ReceiveList::Explicit(vec![ReceiveEntry::default(); 2]);
+                sizes = vec![0, 0];
+            }
+            self.call(
+                handle,
+                Command {
+                    command_id: if auto { 10 } else { 4 },
+                    descriptors: d,
+                    out_pointer_sizes: sizes,
+                    ..Default::default()
+                },
+                0,
+            )
+        }
+        fn tone(&mut self, sample: i16) {
+            // One REV6 voice, 480 interleaved stereo outputs, two 240-frame periods.
+            let mut frame = [0; 0xd30];
+            for (offset, value) in [
+                (0, 0x3656_4552),
+                (4, 16),
+                (8, 128),
+                (12, 0x170),
+                (16, 0x70),
+                (24, 0x930),
+                (28, 0x140),
+                (32, 16),
+                (60, 0xd30),
+                (64, 0x3656_4552),
+                (80, SOUND as u32),
+                (88, 4096),
+                (96, 4),
+                (0xd4, 1_f32.to_bits()),
+                (0xd8, 0.25_f32.to_bits()),
+                (0x14c, 48_000),
+                (0x158, 1),
+                (0x15c, 1_f32.to_bits()),
+                (0x160, 1_f32.to_bits()),
+                (0x17c, 1),
+                (0x19c, u32::MAX),
+                (0x1a0, SOUND as u32),
+                (0x1a8, 960),
+                (0x1b4, 480),
+                (0x2b0, 1_f32.to_bits()),
+                (0x2b4, 48_000),
+                (0x2b8, 2),
+                (0xbd4, 0x7fff_ffff),
+                (0xbd8, u32::MAX),
+                (0xd00, 2),
+            ] {
+                frame[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            for index in [
+                0x134, 0x148, 0x149, 0x1f2, 0x22a, 0x262, 0x2bc, 0xbe0, 0xbe1, 0xd05,
+            ] {
+                frame[index] = 1;
+            }
+            frame[0x14b] = 2;
+            frame[0x29c] = 2;
+            self.mem
+                .write(SOUND, &sample.to_le_bytes().repeat(480))
+                .unwrap();
+            self.mem.write(PAGE, &frame).unwrap();
+            self.mem.write(2 * PAGE, &[0xa5; 0x200]).unwrap();
+        }
+    }
+
+    #[test]
+    fn renderer_takes_a_real_transfer_only_after_validating_the_work_size() {
+        let mut c = Client::new();
+        let transfer = c.transfer();
+        assert_eq!(
+            c.open(c.manager, LENGTH).unwrap().result,
+            ResultCode::InvalidAddressInfo.raw()
+        );
+        for size in [1, LENGTH * 2] {
+            assert_eq!(
+                c.open(transfer, size).unwrap().result,
+                ResultCode::WorkBufferTooSmall.raw()
+            );
+            assert!(!c.s.audio_pins(WORK, LENGTH));
+        }
+        let r = c.open_ok(transfer);
+        assert!(c.s.audio_pins(WORK, 1));
+        assert_eq!(word(c.call(r, command(0), 4).unwrap()), 48_000);
+        assert_eq!(word(c.call(r, command(1), 4).unwrap()), 240);
+        assert_eq!(word(c.call(r, command(2), 4).unwrap()), 2);
+        assert_eq!(word(c.call(r, command(3), 4).unwrap()), 1);
+        assert_ne!(c.open(transfer, LENGTH).unwrap().result, 0);
+        assert!(c.s.close(&mut c.ids, transfer));
+        let duplicate = c.ids.insert(c.ids.get(r).unwrap().clone()).unwrap();
+        assert!(c.s.close(&mut c.ids, r));
+        assert!(c.s.audio_pins(WORK, LENGTH));
+        assert!(c.mem.check(WORK, 1, Permissions::Read).is_err());
+        assert!(c.s.close(&mut c.ids, duplicate));
+        c.s.release_audio(&c.ids, &mut c.mem).unwrap();
+        assert!(!c.s.audio_pins(WORK, LENGTH));
+        c.mem.check(WORK, 1, Permissions::ReadWrite).unwrap();
+    }
+    #[test]
+    fn guest_audio_advances_on_the_clock_and_reports_real_playback_status() {
+        let mut c = Client::new();
+        let transfer = c.transfer();
+        let r = c.open_ok(transfer);
+        let event = c
+            .call(r, command(7), 0)
+            .unwrap()
+            .descriptors
+            .handles
+            .unwrap()
+            .copy[0];
+        let Object::Signal(event) = c.ids.get(event).unwrap().clone() else {
+            panic!()
+        };
+        c.tone(4800);
+        assert_ne!(c.update(r, false, 1).unwrap().result, 0);
+        assert_eq!(c.mem.bytes::<4>(PAGE * 2).unwrap(), [0xa5; 4]);
+        assert_eq!(c.update(r, true, PAGE).unwrap().result, 0);
+        assert_eq!(
+            c.mem.bytes::<4>(PAGE * 2 + 64).unwrap(),
+            5_u32.to_le_bytes()
+        );
+        assert_eq!(c.mem.bytes::<1>(PAGE * 2 + 0x180).unwrap(), [0xa5]);
+        c.call(r, command(5), 0).unwrap();
+        let stream = c.s.renderer.stream().unwrap();
+        assert_eq!(word(c.call(r, command(3), 4).unwrap()), 0);
+        assert!(!c.s.render_audio(STEP - 1).unwrap());
+        assert!(!c.s.signaled(&event));
+        assert!(c.s.render_audio(STEP).unwrap());
+        assert!(c.s.signaled(&event));
+        c.s.clear(&event);
+        assert!(!c.s.render_audio(STEP).unwrap());
+        assert!(!c.s.signaled(&event));
+        let mut buf = [0_i16; 480];
+        assert_eq!(c.s.renderer.mix(&mut buf), 240);
+        assert_eq!(&buf[..2], &[0, 0]);
+        assert!(c.s.render_audio(STEP * 2).unwrap());
+        let mut buf = [0_i16; 480];
+        buf[0] = 30_000;
+        assert_eq!(c.s.renderer.mix(&mut buf), 240);
+        assert_eq!(&buf[..4], &[i16::MAX, 1200, 4800, 1200]);
+        c.mem.write(PAGE + 0x148, &[0]).unwrap();
+        c.mem.write(PAGE + 0x1ba, &[1]).unwrap();
+        c.mem.write(PAGE + 96, &5_u32.to_le_bytes()).unwrap();
+        assert_eq!(c.update(r, false, PAGE).unwrap().result, 0);
+        assert_eq!(
+            c.mem.bytes::<8>(PAGE * 2 + 128).unwrap(),
+            480_u64.to_le_bytes()
+        );
+        assert_eq!(
+            c.mem.bytes::<4>(PAGE * 2 + 136).unwrap(),
+            1_u32.to_le_bytes()
+        );
+        assert!(c.s.render_audio(STEP * 5000).unwrap());
+        let mut all = [0; 480 * 8];
+        assert_eq!(c.s.renderer.mix(&mut all), 480);
+        c.call(r, command(6), 0).unwrap();
+        assert!(c.s.renderer.stream().is_none());
+        assert!(!c.s.signaled(&event));
+        c.call(r, command(5), 0).unwrap();
+        assert_ne!(Some(stream), c.s.renderer.stream());
+    }
+
+    #[test]
+    fn timing_settings_and_invalid_parameters_are_separate_from_playback() {
+        let mut c = Client::new();
+        let transfer = c.transfer();
+        let r = c.open_ok(transfer);
+        let value = |id, n: u32| Command {
+            command_id: id,
+            data: n.to_le_bytes().to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(word(c.call(r, command(9), 4).unwrap()), 100);
+        assert_eq!(c.call(r, value(8, 72), 0).unwrap().result, 0);
+        assert_ne!(c.call(r, value(8, 101), 0).unwrap().result, 0);
+        assert_eq!(word(c.call(r, command(9), 4).unwrap()), 72);
+        assert_eq!(c.call(r, value(12, 4_f32.to_bits()), 0).unwrap().result, 0);
+        assert_ne!(
+            c.call(r, value(12, f32::NAN.to_bits()), 0).unwrap().result,
+            0
+        );
+        assert_eq!(word(c.call(r, command(13), 4).unwrap()), 2_f32.to_bits());
+        assert_eq!(
+            c.call(r, command(11), 0).unwrap().result,
+            ResultCode::UnsupportedOperation.raw()
+        );
+    }
+    #[test]
+    fn guest_sleep_does_not_suspend_the_audio_clock_or_replay_after_stop() {
+        let mut c = Client::new();
+        let transfer = c.transfer();
+        let r = c.open_ok(transfer);
+        c.tone(3200);
+        assert_eq!(c.update(r, false, PAGE).unwrap().result, 0);
+        assert_eq!(c.call(r, command(5), 0).unwrap().result, 0);
+        let mut p = crate::scheduling::load(&[0xd503201f]);
+        p.services = c.s;
+        p.threads[0].life = crate::Life::Sleep(10 * STEP);
+        assert!(matches!(
+            p.run(1, 0).unwrap(),
+            crate::Run::WaitingUntil(STEP)
+        ));
+        assert!(matches!(p.run(1,STEP).unwrap(),crate::Run::WaitingUntil(t) if t==2*STEP));
+        assert!(p.sound_active());
+        let mut pcm = [0; 480];
+        assert_eq!(p.audio_samples(&mut pcm).unwrap(), 240);
+        assert!(pcm.iter().any(|&v| v != 0));
+        p.run(1, 2 * STEP).unwrap();
+        c.s = p.services;
+        assert_eq!(c.call(r, command(6), 0).unwrap().result, 0);
+        p.services = c.s;
+        assert!(!p.sound_active());
+        assert_eq!(p.audio_samples(&mut pcm).unwrap(), 0);
+        assert_eq!(pcm, [0; 480]);
+        assert!(matches!(p.run(1,3*STEP).unwrap(),crate::Run::WaitingUntil(t) if t==10*STEP));
+    }
+
     fn configuration() -> Vec<u8> {
         [
             48_000,

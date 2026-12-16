@@ -232,20 +232,28 @@ fn audio_port(
     Ok(out)
 }
 impl Process {
-    pub fn sound_stream(&self) -> Option<(audio::SessionId, u64)> {
-        self.services.sound.as_ref()?.stream()
+    pub fn sound_stream(&self) -> Option<crate::SoundStream> {
+        let direct = self.services.sound.as_ref().and_then(|m| m.stream());
+        let renderer = self.services.renderer.stream();
+        (direct.is_some() || renderer.is_some()).then_some(crate::SoundStream { direct, renderer })
     }
     pub fn sound_active(&self) -> bool {
         self.sound_stream().is_some()
     }
     pub fn audio_samples(&mut self, out: &mut [i16]) -> Result<usize> {
-        let Some(a) = self.services.sound.as_mut() else {
-            out.fill(0);
-            return Ok(0);
+        if !out.len().is_multiple_of(2) {
+            return Err(Error::Service("audio output", 0));
+        }
+        let count = match &mut self.services.sound {
+            Some(m) => m
+                .pull_stereo(out)
+                .map_err(|_| Error::Service("audio output", 0))?,
+            None => {
+                out.fill(0);
+                0
+            }
         };
-        let count = a
-            .pull_stereo(out)
-            .map_err(|_| Error::Service("audio output", 0))?;
+        let count = count.max(self.services.renderer.mix(out));
         self.poll_waits();
         Ok(count)
     }

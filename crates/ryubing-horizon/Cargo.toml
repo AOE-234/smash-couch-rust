@@ -31,3 +31,4 @@ ryubing-clock = {path="../ryubing-clock"}
 ryubing-sync = {path="../ryubing-sync"}
 ryubing-arbiter = { path = "../ryubing-arbiter" }
 ryubing-audio-config = { path = "../ryubing-audio-config" }
+ryubing-audio-renderer = { path = "../ryubing-audio-renderer" }

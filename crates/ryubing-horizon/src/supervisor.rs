@@ -154,8 +154,10 @@ impl Process {
             addr,
             &buf,
             self.counter,
-        )?;
-        self.memory.write(addr, &reply)?;
+        );
+        self.services
+            .release_audio(&self.objects, &mut self.memory)?;
+        self.memory.write(addr, &reply?)?;
         self.exited |= self.services.applet.host.exit;
         Ok(0)
     }
@@ -163,7 +165,7 @@ impl Process {
         let Some(end) = start.checked_add(size) else {
             return true;
         };
-        self.objects.values().any(|obj|matches!(obj,Object::Transfer{start:a,size:n} if *a<end && start<a.saturating_add(*n)))
+        self.services.audio_pins(start,size) || self.objects.values().any(|obj|matches!(obj,Object::Transfer{start:a,size:n} if *a<end && start<a.saturating_add(*n)))
     }
     fn transfer(&mut self, start: u64, size: u64, permission: u64) -> (u64, u64) {
         use crate::memory::PAGE;
@@ -384,7 +386,9 @@ impl Process {
                 result
             }
             0x16 => {
-                if let Some(Object::Transfer { start, size }) = self.objects.get(x[0] as u32) {
+                if let Some(Object::Transfer { start, size }) = self.objects.get(x[0] as u32)
+                    && !self.services.audio_pins(*start, *size)
+                {
                     self.memory.protect(*start, *size, Permissions::ReadWrite)?;
                 }
                 let abandoned = match self.objects.get(x[0] as u32) {
@@ -392,6 +396,8 @@ impl Process {
                     _ => None,
                 };
                 if self.services.close(&mut self.objects, x[0] as u32) {
+                    self.services
+                        .release_audio(&self.objects, &mut self.memory)?;
                     if let Some(t) = abandoned
                         && !self
                             .objects
