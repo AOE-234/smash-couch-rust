@@ -573,6 +573,10 @@ name = "ryubing-applet"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-arbiter"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-audio"
 version = "0.1.0"
 
@@ -657,6 +661,7 @@ version = "0.1.0"
 dependencies = [
  "ryubing-accounts",
  "ryubing-applet",
+ "ryubing-arbiter",
  "ryubing-audio",
  "ryubing-audio-out",
  "ryubing-clock",

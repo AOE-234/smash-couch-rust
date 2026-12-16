@@ -2,6 +2,7 @@
 //! thread schedules guest threads cooperatively. Unimplemented operations
 //! stop with an explicit reason instead of returning fabricated game state.
 #![forbid(unsafe_code)]
+mod arbitration;
 pub mod gpu;
 pub mod handles;
 pub mod memory;
@@ -63,6 +64,7 @@ enum Life {
     Ready,
     Sleep(u64),
     Waiting(u64),
+    Arbitration,
     Dead,
 }
 struct Thread {
@@ -80,6 +82,7 @@ pub struct Process {
     threads: Vec<Thread>,
     objects: Handles<Object>,
     services: Services,
+    arbiter: ryubing_arbiter::Arbiter,
     heap_size: u64,
     title_id: u64,
     stack_size: u64,
@@ -191,6 +194,7 @@ impl Process {
             threads: vec![],
             objects: Handles::new(1024).ok_or(Error::Resource)?,
             services: Services::new(),
+            arbiter: Default::default(),
             heap_size: 0,
             title_id,
             stack_size,
@@ -243,6 +247,11 @@ impl Process {
             self.memory.unmap(tls, PAGE, State::ThreadLocal)?;
             return Err(Error::Resource);
         };
+        if self.arbiter.register(id, priority).is_err() {
+            self.objects.close(handle);
+            self.memory.unmap(tls, PAGE, State::ThreadLocal)?;
+            return Err(Error::Resource);
+        }
         let mut cpu = Cpu {
             pc,
             sp,
@@ -280,9 +289,15 @@ impl Process {
     fn retire_thread(&mut self, id: usize) -> Result<()> {
         let t = &mut self.threads[id];
         if t.life != Life::Dead {
+            // ExitThread and abandoned never-started threads are not waiting.
+            self.arbiter
+                .release_owner(id)
+                .map_err(|_| Error::Resource)?;
+            self.arbiter.unregister(id).map_err(|_| Error::Resource)?;
             self.memory.unmap(t.tls, PAGE, State::ThreadLocal)?;
             t.waits.clear();
             t.life = Life::Dead;
+            self.deliver_completions();
         }
         Ok(())
     }
@@ -319,6 +334,12 @@ impl Process {
     /// rescan waiters at the tick where a guest-visible signal is delivered.
     pub fn advance_clock(&mut self, now: u64) {
         self.counter = self.counter.max(now);
+        if self.counter > self.arbiter.now() {
+            // The counter is monotonic. ClockReversed is the only poll error.
+            if self.arbiter.poll(self.counter).is_ok_and(|n| n != 0) {
+                self.deliver_completions();
+            }
+        }
         self.poll_waits();
     }
     /// The caller supplies elapsed ticks at KernelConstants.CounterFrequency.
@@ -339,7 +360,7 @@ impl Process {
             let Some(index) = (0..n)
                 .map(|off| (self.next + off) % n)
                 .filter(|&i| self.threads[i].life == Life::Ready)
-                .min_by_key(|&i| self.threads[i].priority)
+                .min_by_key(|&i| self.effective_priority(i))
             else {
                 if self
                     .threads
@@ -354,6 +375,7 @@ impl Process {
                     .iter()
                     .filter_map(|t| match t.life {
                         Life::Sleep(at) => Some(at),
+                        Life::Arbitration => Some(self.arbiter.next_deadline().unwrap_or(u64::MAX)),
                         Life::Waiting(at) => {
                             Some(at.min(self.counter.saturating_add(COUNTER_HZ / 1000)))
                         }

@@ -27,3 +27,4 @@ ryubing-twod = { path = "../ryubing-twod" }
 ryubing-accounts = {path="../ryubing-accounts"}
 ryubing-clock = {path="../ryubing-clock"}
 ryubing-sync = {path="../ryubing-sync"}
+ryubing-arbiter = { path = "../ryubing-arbiter" }

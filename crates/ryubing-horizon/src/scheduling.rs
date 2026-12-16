@@ -20,7 +20,7 @@ fn load(words: &[u32]) -> Process {
 // ADD X0, X0, #1 followed by a branch back to the ADD.
 fn two_threads() -> (Process, u32) {
     let mut p = load(&[0x91000400, 0x17ffffff]);
-    p.threads[0].priority = 24;
+    assert!(p.update_priority(0, 24));
     let handle = p.create_thread(CODE, 0, STACK_TOP - 0x100, 24, 0).unwrap();
     p.threads[1].life = Life::Ready;
     (p, handle)
@@ -32,7 +32,7 @@ fn priorities_take_effect_and_equals_rotate() {
     p.run(1, 0).unwrap();
     p.run(1, 1).unwrap();
     assert_eq!((p.threads[0].cpu.x[0], p.threads[1].cpu.x[0]), (1, 1));
-    p.threads[1].priority = 4;
+    assert!(p.update_priority(1, 4));
     p.run(2, 2).unwrap();
     assert_eq!((p.threads[0].cpu.x[0], p.threads[1].cpu.x[0]), (1, 2));
 }
@@ -95,4 +95,52 @@ fn the_time_page_cannot_be_unmapped_as_controller_memory() {
     assert_eq!(p.memory.query(at).state, State::Shared);
     assert_eq!(perform(&mut p, 0x14, clock, PAGE), 0);
     assert_eq!(p.memory.query(at).state, State::Unmapped);
+}
+
+#[test]
+fn mutex_handoff_and_inheritance_reach_the_scheduler() {
+    use ryubing_cpu::Memory;
+    let (mut p, requester) = two_threads();
+    let owner = p.threads[0].cpu.x[1] as u32;
+    let mutex = STACK_TOP - 4;
+    p.memory
+        .write(
+            mutex,
+            &(owner | ryubing_arbiter::HAS_LISTENERS).to_le_bytes(),
+        )
+        .unwrap();
+    assert!(p.update_priority(1, 7));
+    p.threads[1].cpu.x[..3].copy_from_slice(&[owner as u64, mutex, requester as u64]);
+    p.supervise(1, 0x1a).unwrap();
+    assert_eq!(p.threads[1].life, Life::Arbitration);
+    assert_eq!(p.effective_priority(0), 7);
+    p.threads[0].cpu.x[0] = mutex;
+    p.supervise(0, 0x1b).unwrap();
+    assert_eq!(p.effective_priority(0), 24);
+    assert_eq!(p.threads[1].life, Life::Ready);
+    assert_eq!(p.threads[1].cpu.x[0], 0);
+    assert_eq!(p.memory.bytes::<4>(mutex).unwrap(), requester.to_le_bytes());
+}
+#[test]
+fn address_wait_does_not_block_the_mac_or_lose_a_signal() {
+    let (mut p, _) = two_threads();
+    let addr = STACK_TOP - 8;
+    for signal in [false, true] {
+        p.threads[1].cpu.x[..4].copy_from_slice(&[addr, 2, 0, 1000]);
+        p.supervise(1, 0x34).unwrap();
+        assert_eq!(p.threads[1].life, Life::Arbitration);
+        let due = p.arbiter.next_deadline().unwrap();
+        p.advance_clock(due - 1);
+        assert_eq!(p.threads[1].life, Life::Arbitration);
+        if signal {
+            p.threads[0].cpu.x[..4].copy_from_slice(&[addr, 0, 0, 1]);
+            p.supervise(0, 0x35).unwrap();
+        }
+        p.advance_clock(due);
+        assert_eq!(p.threads[1].life, Life::Ready);
+        assert_eq!(
+            p.threads[1].cpu.x[0],
+            if signal { 0 } else { (117 << 9) | 1 }
+        );
+    }
 }

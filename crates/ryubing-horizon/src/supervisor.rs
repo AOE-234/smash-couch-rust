@@ -291,15 +291,18 @@ impl Process {
             }
             0xc => match thread_index(self, i, x[1] as u32) {
                 Some(t) => {
-                    value = self.threads[t].priority as u64;
+                    value = self.effective_priority(t) as u64;
                     0
                 }
                 None => INVALID_HANDLE,
             },
             0xd => match thread_index(self, i, x[0] as u32) {
                 Some(t) if x[1] < 64 => {
-                    self.threads[t].priority = x[1] as u8;
-                    0
+                    if self.update_priority(t, x[1] as u8) {
+                        0
+                    } else {
+                        INVALID_STATE
+                    }
                 }
                 Some(_) => INVALID_ENUM,
                 None => INVALID_HANDLE,
@@ -420,6 +423,7 @@ impl Process {
                 }
                 None => INVALID_HANDLE,
             },
+            0x1a..=0x1d | 0x34 | 0x35 => self.arbitrate(i, svc),
             0x1e => self.counter,
             0x1f => match self.memory.string(x[1], 12) {
                 Ok(name) if name == "sm:" => {
