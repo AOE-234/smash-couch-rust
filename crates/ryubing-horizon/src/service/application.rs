@@ -51,8 +51,7 @@ impl am::Host for Host {
         Ok(())
     }
     fn performance_mode(&mut self) -> am::AmResult<u32> {
-        // This guest is configured for docked mode.
-        Ok(1)
+        Ok(super::management::DOCKED_MODE)
     }
 }
 pub(super) fn new() -> am::Applet<Host> {

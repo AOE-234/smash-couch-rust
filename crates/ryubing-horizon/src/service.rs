@@ -2,6 +2,7 @@
 //! as host file names, network destinations, or operating system handles.
 mod application;
 mod controllers;
+mod management;
 mod renderer;
 mod saves;
 mod sound;
@@ -29,6 +30,10 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Service {
     Manager,
+    PowerManager,
+    PowerSession,
+    LogManager,
+    Logger,
     FileSystem,
     ProgramData,
     Save(saves::Endpoint),
@@ -95,6 +100,7 @@ impl Domain {
 pub(super) struct Services {
     pub hid: Vec<u8>,
     npads: controllers::Npads,
+    management: management::State,
     pub clock: time::State,
     pub time_pages: Vec<u64>,
     pub account: user::State,
@@ -209,6 +215,7 @@ impl Services {
             clock: time::State::new(0, *b"Smash Couch time"),
             time_pages: vec![],
             account: user::State::default(),
+            management: management::State::default(),
             storage: Default::default(),
             saves: Default::default(),
             mappings: vec![],
@@ -299,7 +306,9 @@ impl Services {
                         return Err(Error::Ipc);
                     }
                     Answer::child(match &name[..n] {
-                        b"nvdrv" => Service::Video,
+                        b"nvdrv" | b"nvdrv:a" => Service::Video,
+                        b"apm" | b"apm:am" => Service::PowerManager,
+                        b"lm" => Service::LogManager,
                         b"fsp-srv" => Service::FileSystem,
                         b"acc:u0" => Service::LocalUser(user::Service::Account),
                         b"set" => Service::LocalUser(user::Service::Settings),
@@ -314,6 +323,10 @@ impl Services {
                 }
                 _ => return Err(Error::Service("service manager", cmd)),
             },
+            Service::PowerManager
+            | Service::PowerSession
+            | Service::LogManager
+            | Service::Logger => self.management.dispatch(service, call)?,
             Service::Video => self.video(call, objects)?,
             Service::FileSystem if call.cmd == 51 => self.mount_save(call)?,
             Service::Save(endpoint) => self.save(endpoint, call)?,

@@ -50,7 +50,7 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         return Err(Error::Ipc);
     }
     let valid = match (service, cmd) {
-        (Some(FileSystem), 1) => pid && copies.is_empty(),
+        (Some(FileSystem), 1) | (Some(LogManager), 0) => pid && copies.is_empty(),
         (Some(RendererManager), 0) => pid && matches!(copies, [_, CURRENT_PROCESS]),
         (Some(Video), 3) => matches!(copies, [CURRENT_PROCESS, _]) && !pid,
         (Some(Application(am::ROOT)), 0) | (Some(AudioManager), 1 | 3) => {
@@ -71,6 +71,20 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
     let inputs = d.statics.len().max(d.send.len());
     let outputs = d.receive_list.entries().len().max(d.receive.len());
     let ok = match (service, cmd) {
+        (Some(Logger), 0) => {
+            // AutoSelect permits one pointer and one map-alias descriptor.
+            // A zero-length alternate is normal. Don't ignore two payloads.
+            inputs == 1
+                && outputs == 0
+                && d.statics
+                    .iter()
+                    .map(|v| (v.address, v.size))
+                    .chain(d.send.iter().map(|v| (v.address, v.size)))
+                    .filter(|(a, n)| *a != 0 && *n != 0)
+                    .count()
+                    == 1
+                && d.input_buffer(0).is_some_and(|(a, n)| a != 0 && n != 0)
+        }
         (Some(Hid), 102) => d.statics.len() == 1 && d.send.is_empty() && outputs == 0,
         (Some(LocalUser(user::Service::Account)), 2 | 3 | 60 | 131 | 141)
         | (Some(LocalUser(user::Service::Settings)), 1) => {
@@ -119,6 +133,10 @@ impl Services {
             (None, 0 | 2 | 3) => 0,
             (None, 1 | 4) => 4,
             (Some(Manager), 0) if tipc => 0,
+            (Some(PowerManager), 0 | 1 | 6) | (Some(LogManager | Logger), 0) => 0,
+            (Some(PowerSession), 0) => 8,
+            (Some(PowerSession | Logger), 1) => 4,
+            (Some(PowerSession), 2) => 1,
             (Some(LocalUser(s)), _) => {
                 user::inline_size(s, cmd).ok_or(Error::Service("profile and settings", cmd))?
             }
@@ -167,6 +185,7 @@ impl Services {
             (Some(Clock(time::Service::Root)), 20) => Some(true),
             (Some(Clock(time::Service::Root)), 0..=5)
             | (Some(LocalUser(user::Service::Account)), 5)
+            | (Some(PowerManager | LogManager), 0)
             | (Some(Manager), 1)
             | (Some(Hid), 0)
             | (Some(RendererManager), 0 | 2 | 4)
