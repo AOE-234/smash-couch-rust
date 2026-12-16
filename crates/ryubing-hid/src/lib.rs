@@ -13,6 +13,9 @@
 //! Layouts match NpadInternalState, HidVector, AppletFooterUiType and the packed
 //! SixAxisSensorState in Ryubing. Motion samples are not populated yet.
 
+mod peripherals;
+pub use peripherals::{Device, PERIPHERAL_SIZE, Peripherals, TouchEvent};
+
 use std::fmt;
 use std::mem::{offset_of, size_of};
 
@@ -471,7 +474,7 @@ fn push<const N: usize>(
     mut body: [u8; N],
     supplied_number: Option<u64>,
 ) -> Result<(), Error> {
-    if N != COMMON_BODY_SIZE && N != size_of::<Triggers>() {
+    if N != COMMON_BODY_SIZE && N != size_of::<Triggers>() && !matches!(N, 0x20 | 0x30 | 0x290) {
         return Err(Error::InvalidRing);
     }
 
