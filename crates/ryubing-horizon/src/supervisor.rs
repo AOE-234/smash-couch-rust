@@ -186,6 +186,7 @@ impl Process {
                 .checked_add(size)
                 .is_none_or(|end| end > block.start + block.size)
             || self.overlaps_transfer(start, size)
+            || self.services.video.pins(start, size)
         {
             return (INVALID_MEMORY, 0);
         }
@@ -207,7 +208,8 @@ impl Process {
                 if x[1] & 0xffff_fffe_001f_ffff != 0 {
                     INVALID_SIZE
                 } else if x[1] < self.heap_size
-                    && self.overlaps_transfer(HEAP + x[1], self.heap_size - x[1])
+                    && (self.overlaps_transfer(HEAP + x[1], self.heap_size - x[1])
+                        || self.services.video.pins(HEAP + x[1], self.heap_size - x[1]))
                 {
                     INVALID_MEMORY
                 } else if x[1] > HEAP_SIZE
@@ -229,6 +231,7 @@ impl Process {
                 };
                 if let Some(p) = perm {
                     if !self.overlaps_transfer(x[0], x[1])
+                        && (p == Permissions::ReadWrite || !self.services.video.pins(x[0], x[1]))
                         && self.memory.protect(x[0], x[1], p).is_ok()
                     {
                         0

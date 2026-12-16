@@ -17,6 +17,13 @@ pub(crate) struct Video {
     last_refresh: u64,
     channel: Option<Channel>,
 }
+impl Video {
+    /// The CPU and GPU share the same backing. A guest cannot replace
+    /// writable storage while a mapping or a displayed buffer owns it.
+    pub(crate) fn pins(&self, start: u64, size: u64) -> bool {
+        self.device.driver().overlaps_pinned(start, size)
+    }
+}
 struct Context<'a> {
     transfer: Option<u64>,
     memory: &'a mut AddressSpace,
@@ -177,6 +184,88 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_gpu_backing_survives_cpu_permissions_and_heap_shrink() {
+        use crate::{
+            HEAP,
+            memory::{PAGE, Permissions},
+            scheduling,
+        };
+        use ryubing_nvmap::ioctl;
+        let mut guest = scheduling::load(&[0xd503_201f]);
+        let invoke = |p: &mut Process, svc: u16, args: [u64; 4]| {
+            p.threads[0].cpu.x[..4].copy_from_slice(&args);
+            p.supervise(0, svc).unwrap();
+            p.threads[0].cpu.x[0]
+        };
+        let size = 2 * 1024 * 1024;
+        assert_eq!(invoke(&mut guest, 1, [0, size, 0, 0]), 0);
+        let video = &mut guest.services.video;
+        let dev = &mut video.device;
+        let mut context = Context {
+            transfer: Some(PAGE),
+            memory: &mut guest.memory,
+            channel: &mut video.channel,
+            counter: 0,
+            failure: None,
+            work: gpu::Work::default(),
+            points: &mut video.points,
+        };
+        let le = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let init = dev.dispatch(3, &le(&[PAGE as u32]), nv::Buffers::default(), &mut context);
+        assert_eq!(init.inline, [0; 4]);
+        let open = dev.dispatch(
+            0,
+            &[],
+            nv::Buffers {
+                input: b"/dev/nvmap\0",
+                ..Default::default()
+            },
+            &mut context,
+        );
+        let fd = u32::from_le_bytes(open.inline[..4].try_into().unwrap());
+        let mut call = |op: u32, args: &[u32]| {
+            let input = le(args);
+            let r = dev.dispatch(
+                1,
+                &le(&[fd, op]),
+                nv::Buffers {
+                    input: &input,
+                    output_capacity: input.len(),
+                    ..Default::default()
+                },
+                &mut context,
+            );
+            assert_eq!(r.inline, [0; 4]);
+            r.output
+        };
+        let created = call(ioctl::CREATE, &[PAGE as u32, 0]);
+        let h = u32::from_le_bytes(created[4..8].try_into().unwrap());
+        call(
+            ioctl::ALLOC,
+            &[h, 0, 0, 0, 0, 0, HEAP as u32, (HEAP >> 32) as u32],
+        );
+        dev.set_display_objects(&[h], |b| gpu::authorized(&guest.memory, b))
+            .unwrap();
+        assert_ne!(invoke(&mut guest, 1, [0, 0, 0, 0]), 0);
+        assert_ne!(invoke(&mut guest, 2, [HEAP, PAGE, 1, 0]), 0);
+        assert_ne!(invoke(&mut guest, 0x15, [0, HEAP, PAGE, 0]), 0);
+        assert_eq!(guest.memory.query(HEAP).permissions, Permissions::ReadWrite);
+        assert_eq!(invoke(&mut guest, 2, [HEAP + PAGE, PAGE, 1, 0]), 0);
+        guest
+            .services
+            .video
+            .device
+            .set_display_objects(&[], |_| true)
+            .unwrap();
+        assert_eq!(invoke(&mut guest, 2, [HEAP, PAGE, 1, 0]), 0);
+        assert_eq!(invoke(&mut guest, 1, [0, 0, 0, 0]), 0);
+    }
     #[test]
     fn presentation_waits_for_both_the_timestamp_and_swap_interval() {
         let mut q = ryubing_surface::QueueInput {

@@ -455,6 +455,42 @@ impl Scanout {
 mod tests {
     use super::*;
     use crate::memory::PAGE;
+
+    #[test]
+    fn display_pins_only_the_backing_pages_until_release() {
+        use ryubing_nvmap::Allocation;
+        let mut memory = AddressSpace::new();
+        memory.resize_heap(PAGE, 0, 4 * PAGE).unwrap();
+        let mut driver = Driver::new();
+        let handle = driver.create((2 * PAGE) as u32).unwrap();
+        let valid = |b| authorized(&memory, b);
+        driver
+            .alloc(
+                Allocation {
+                    handle,
+                    heap_mask: 0,
+                    flags: 0,
+                    align: 0,
+                    kind: 0,
+                    address: 2 * PAGE,
+                },
+                valid,
+            )
+            .unwrap();
+        driver.set_display_objects(&[handle], valid).unwrap();
+        driver.free(handle).unwrap();
+        assert!(!driver.overlaps_pinned(PAGE, PAGE));
+        assert!(!driver.overlaps_pinned(4 * PAGE, PAGE));
+        assert!(!driver.overlaps_pinned(3 * PAGE, 0));
+        assert!(driver.overlaps_pinned(u64::MAX, PAGE));
+        assert!(driver.overlaps_pinned(PAGE, 2 * PAGE));
+        assert!(driver.overlaps_pinned(3 * PAGE, 2 * PAGE));
+        assert!(driver.overlaps_pinned(PAGE, 4 * PAGE));
+        driver.set_display_objects(&[], valid).unwrap();
+        assert!(!driver.overlaps_pinned(3 * PAGE, 2 * PAGE));
+        memory.resize_heap(PAGE, 4 * PAGE, 2 * PAGE).unwrap();
+    }
+
     #[test]
     fn overlapping_translated_mappings_cannot_corrupt_a_copy() {
         use dma::dma::*;

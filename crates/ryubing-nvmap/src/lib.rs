@@ -315,6 +315,36 @@ impl Driver {
         containing(&self.mappings, address).copied()
     }
 
+    fn pinned_handles(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.display_owners
+            .iter()
+            .copied()
+            .chain(self.mappings.values().map(|m| m.handle))
+    }
+
+    /// Display and GPU access require the whole object to remain authorized,
+    /// even when a mapping exposes only part of it. A handle alone is no pin.
+    pub fn overlaps_pinned(&self, start: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let Some(limit) = start.checked_add(size) else {
+            return true;
+        };
+        self.pinned_handles().any(|id| {
+            let Ok(object) = self.object(id) else {
+                return true;
+            };
+            let Some(base) = object.address else {
+                return true;
+            };
+            base < limit
+                && base
+                    .checked_add(u64::from(object.size))
+                    .is_none_or(|end| start < end)
+        })
+    }
+
     pub fn create(&mut self, size: u32) -> Result<Handle> {
         if self.objects.len() >= MAX_OBJECTS {
             return Err(OutOfMemory);
@@ -520,6 +550,9 @@ impl Driver {
         let limit = va_range(offset, size)?;
         self.mappings
             .retain(|&base, _| base < offset || base >= limit);
+        let pinned: std::collections::BTreeSet<_> = self.pinned_handles().collect();
+        self.objects
+            .retain(|id, o| o.refs != 0 || pinned.contains(id));
         self.kinds.retain(|&base, _| base < offset || base >= limit);
         self.reservations.remove(&offset);
         Ok(())
@@ -706,6 +739,7 @@ impl Driver {
             return Err(InvalidSize);
         }
         let mut staged = BTreeMap::<u64, Mapping>::new();
+        let mut removals = Vec::new();
 
         for entry in entries {
             if entry.flags != 0 {
@@ -728,7 +762,8 @@ impl Driver {
                 if old.size != size || old.va_allocated {
                     return Err(NotSupported);
                 }
-                Mapping { handle: 0, ..old }
+                removals.push(old);
+                old
             } else {
                 self.check_fixed(offset, size, BIG_PAGE)?;
                 let object = self.object(entry.handle)?;
@@ -750,16 +785,18 @@ impl Driver {
             staged.insert(offset, mapping);
         }
 
-        let removed = staged.values().filter(|m| m.handle == 0).count();
+        let removed = removals.len();
         if self.mappings.len() - removed + (staged.len() - removed) > MAX_REGIONS {
             return Err(OutOfMemory);
         }
-        for (offset, mapping) in staged {
-            if mapping.handle == 0 {
-                self.remove_mapping(mapping)?;
-            } else {
-                self.mappings.insert(offset, mapping);
-            }
+        // A batch can move the last mapping of an object with no other owners.
+        // Publish additions before removing any of the original mappings.
+        for old in &removals {
+            staged.remove(&old.offset);
+        }
+        self.mappings.extend(staged);
+        for old in removals {
+            self.remove_mapping(old)?;
         }
         Ok(())
     }
@@ -1447,6 +1484,71 @@ mod tests {
         assert_eq!(changed.kind, 12);
         assert_eq!(changed.cpu_address, CPU + 0x2000);
         assert_eq!(d.translate(base + 0x2000, 1, valid).unwrap().kind, 7);
+    }
+
+    #[test]
+    fn remap_preserves_a_moved_pin_and_reclaims_the_last_mapping() {
+        let (mut d, h) = allocated(0x20000);
+        d.reserve(2, 0x10000, FIXED_OFFSET, VA_SPLIT).unwrap();
+        let first = Remap {
+            flags: 0,
+            kind: 0,
+            handle: h,
+            map_offset: 0,
+            gpu_offset: 0x40000,
+            pages: 1,
+        };
+        let second = Remap {
+            gpu_offset: first.gpu_offset + 1,
+            ..first
+        };
+        let remove = |entry: Remap| Remap { handle: 0, ..entry };
+        assert!(!d.overlaps_pinned(CPU, PAGE));
+        d.remap(&[first], valid).unwrap();
+        d.set_display_objects(&[h], valid).unwrap();
+        d.free(h).unwrap();
+        d.set_display_objects(&[], valid).unwrap();
+        assert_eq!(d.object(h).unwrap().refs, 0);
+        assert!(d.overlaps_pinned(CPU + BIG_PAGE, PAGE));
+        for (old, new) in [(first, second), (second, first)] {
+            d.remap(&[remove(old), new], valid).unwrap();
+            let va = u64::from(new.gpu_offset) << 16;
+            assert_eq!(d.translate(va, PAGE, valid).unwrap().cpu_address, CPU);
+        }
+        assert_eq!(d.remap(&[remove(first); 2], valid), Err(InvalidInput));
+        assert!(d.overlaps_pinned(CPU, PAGE));
+        d.remap(&[remove(first)], valid).unwrap();
+        assert_eq!(d.object(h), Err(InvalidInput));
+        assert!(!d.overlaps_pinned(CPU, PAGE));
+    }
+
+    #[test]
+    fn display_and_imports_outlive_mapping_removal() {
+        let (mut d, h) = allocated(0x10000);
+        d.reserve(1, 0x10000, FIXED_OFFSET, VA_SPLIT).unwrap();
+        let entry = Remap {
+            flags: 0,
+            kind: 0,
+            handle: h,
+            map_offset: 0,
+            gpu_offset: 0x40000,
+            pages: 1,
+        };
+        d.set_display_objects(&[h], valid).unwrap();
+        d.free(h).unwrap();
+        d.remap(&[entry], valid).unwrap();
+        d.remap(&[Remap { handle: 0, ..entry }], valid).unwrap();
+        assert!(d.overlaps_pinned(CPU, PAGE));
+        assert_eq!(d.from_id(h), Ok(h));
+        d.set_display_objects(&[], valid).unwrap();
+        assert_eq!(d.object(h).unwrap().refs, 1);
+        assert!(!d.overlaps_pinned(CPU, PAGE));
+        d.remap(&[entry], valid).unwrap();
+        d.set_display_objects(&[h], valid).unwrap();
+        d.free(h).unwrap();
+        d.set_display_objects(&[], valid).unwrap();
+        d.unreserve(VA_SPLIT, 1, 0x10000).unwrap();
+        assert_eq!(d.object(h), Err(InvalidInput));
     }
 
     #[test]

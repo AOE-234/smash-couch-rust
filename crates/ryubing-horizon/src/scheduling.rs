@@ -1,6 +1,6 @@
 use super::*;
 use crate::service::Signal;
-fn load(words: &[u32]) -> Process {
+pub(crate) fn load(words: &[u32]) -> Process {
     let mut image = vec![0; 0x100 + words.len() * 4];
     image[..4].copy_from_slice(b"NSO0");
     for (i, n) in [
