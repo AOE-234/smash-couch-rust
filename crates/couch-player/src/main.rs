@@ -1,0 +1,128 @@
+#![forbid(unsafe_code)]
+mod controls;
+mod launch;
+#[cfg(target_os = "macos")]
+mod mac;
+
+use couch_session::{PlayerBridge, PlayerInput};
+use launch::Launch;
+use ryubing_hid::Hid;
+use ryubing_horizon::{COUNTER_HZ, Process, Run};
+use std::{
+    error::Error,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const SLICE: u64 = 8192;
+const POLL: Duration = Duration::from_millis(4);
+
+struct Player {
+    process: Process,
+    hid: Hid,
+    bridge: Option<PlayerBridge>,
+    start: Instant,
+    next_input: Duration,
+    due: Duration,
+}
+
+fn counter(elapsed: Duration) -> u64 {
+    let value = elapsed.as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+fn duration(ticks: u64) -> Duration {
+    let nanos = (u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(COUNTER_HZ));
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+impl Player {
+    fn open(launch: Launch) -> Result<Self> {
+        let (bridge, image) = match launch {
+            Launch::Managed { data, game } => {
+                let bridge = PlayerBridge::connect(&data)?;
+                (Some(bridge), launch::read_image(&game, true)?)
+            }
+            Launch::Standalone(file) => (None, launch::read_image(&file, false)?),
+        };
+        let mut process = Process::load(image)?;
+        let hid = Hid::new();
+        process.set_input(hid.bytes())?;
+        Ok(Self {
+            process,
+            hid,
+            bridge,
+            start: Instant::now(),
+            next_input: Duration::ZERO,
+            due: Duration::ZERO,
+        })
+    }
+    /// One bounded guest slice. The window and return signal are serviced
+    /// between slices even if the guest spins or sleeps indefinitely.
+    fn advance(&mut self) -> Result<Option<Duration>> {
+        let now = self.start.elapsed();
+        if self
+            .bridge
+            .as_ref()
+            .is_some_and(PlayerBridge::return_requested)
+        {
+            return Ok(None);
+        }
+        if now >= self.next_input {
+            let values = if let Some(bridge) = &self.bridge {
+                bridge.health()?;
+                bridge.inputs()
+            } else {
+                [PlayerInput::default(); 8]
+            };
+            let pads = values.map(controls::pad);
+            self.hid
+                .update(&pads)
+                .map_err(|_| "The controller data was incomplete.")?;
+            self.process.set_input(self.hid.bytes())?;
+            self.next_input = now + POLL;
+        }
+        if now >= self.due {
+            match self.process.run(SLICE, counter(now))? {
+                Run::Exited => return Ok(None),
+                Run::WaitingUntil(ticks) => self.due = duration(ticks),
+                Run::Budget => self.due = now,
+            }
+        }
+        let wait = self
+            .next_input
+            .min(self.due)
+            .saturating_sub(self.start.elapsed());
+        Ok(Some(wait))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let result = Launch::parse(&args).map_err(Into::into).and_then(mac::run);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Smash Couch Player — {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn main() -> ExitCode {
+    eprintln!("The Rust player needs an Apple Silicon Mac.");
+    ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kernel_ticks_round_up_sleep_deadlines() {
+        assert_eq!(counter(Duration::from_secs(1)), 19_200_000);
+        for ticks in [0, 1, 1111, 19_200_000, 68_000_000_000] {
+            assert_eq!(counter(duration(ticks)), ticks);
+        }
+    }
+}

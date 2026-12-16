@@ -85,6 +85,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "couch-player"
+version = "0.1.0"
+dependencies = [
+ "couch-session",
+ "couch-window",
+ "rustix",
+ "ryubing-hid",
+ "ryubing-horizon",
+ "ryubing-loader",
+]
+
+[[package]]
 name = "couch-session"
 version = "0.1.0"
 dependencies = [
@@ -570,6 +582,10 @@ dependencies = [
 
 [[package]]
 name = "ryubing-metal-state"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-nvmap"
 version = "0.1.0"
 
 [[package]]

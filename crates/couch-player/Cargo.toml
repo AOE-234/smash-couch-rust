@@ -1,0 +1,17 @@
+[package]
+name = "couch-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rust player process for Smash Couch"
+
+[dependencies]
+ryubing-horizon = {path="../ryubing-horizon"}
+ryubing-hid = {path="../ryubing-hid"}
+ryubing-loader = {path="../ryubing-loader"}
+couch-session = {path="../couch-session"}
+rustix = {version="1.1",features=["fs"]}
+
+[target.'cfg(target_os = "macos")'.dependencies]
+couch-window = {path="../couch-window"}
