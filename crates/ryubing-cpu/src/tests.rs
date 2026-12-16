@@ -817,3 +817,54 @@ fn crc32b_reads_the_source_before_it_updates_the_same_register() {
     assert!(matches!(cpu.step(&mut ram), Outcome::Continue));
     assert_eq!(cpu.x[0], 0x00dd_eeff);
 }
+
+#[test]
+fn arithmetic_limits_and_upper_narrowing_survive_full_dispatch() {
+    // clang AArch64 assembly with independent register numbers. The seeded
+    // QC and exception flags have to survive later non-saturating operations.
+    let ops = [
+        0x4e22_0c20, // sqadd v0.16b, v1.16b, v2.16b
+        0x4ea1_4883, // sqxtn2 v3.4s, v4.2d
+        0x4fb7_d8c5, // sqrdmulh v5.4s, v6.4s, v23.s[3]
+        0x7ee9_2d07, // uqsub d7, d8, d9
+        0x5ee0_396a, // suqadd d10, d11
+        0x7e20_79ac, // sqneg b12, b13
+        0x5e70_b5ee, // sqdmulh h14, h15, h16
+        0x7e21_4a51, // uqxtn b17, h18
+        0x7ea1_2a93, // sqxtun s19, d20
+    ];
+    let mut ram = Ram::new();
+    let mut cpu = Cpu::new();
+    cpu.fpsr = 0x11;
+    let v = &mut cpu.vectors.v;
+    v[1] = u128::from_le_bytes([126; 16]);
+    v[2] = u128::from_le_bytes([3; 16]);
+    v[3] = 0x1234_5678_90ab_cdef;
+    v[4] = (0xffff_ffff_ffff_fffdu128 << 64) | 0x1_0000_0000;
+    v[6] = 0x00000007_00000005_00000003_00000001;
+    v[23] = 0x4000_0000u128 << 96;
+    v[8] = 7;
+    v[9] = 11;
+    v[10] = 1 << 63;
+    v[11] = u64::MAX as u128;
+    v[13] = 128;
+    v[15] = 0x4000;
+    v[16] = 0xc000;
+    v[18] = 300;
+    v[20] = u128::MAX;
+    for (i, op) in ops.into_iter().enumerate() {
+        ram.instruction(i * 4, op);
+        assert!(matches!(cpu.step(&mut ram), Outcome::Continue), "{op:08x}");
+        assert_eq!(cpu.fpsr, 0x0800_0011);
+    }
+    let v = &cpu.vectors.v;
+    assert_eq!(v[0].to_le_bytes(), [127; 16]);
+    assert_eq!(v[3], 0xffff_fffd_7fff_ffff_1234_5678_90ab_cdef);
+    assert_eq!(v[5], 0x00000004_00000003_00000002_00000001);
+    assert_eq!(v[7], 0);
+    assert_eq!(v[10], i64::MAX as u128);
+    assert_eq!(v[12], 127);
+    assert_eq!(v[14], 0xe000);
+    assert_eq!(v[17], 255);
+    assert_eq!(v[19], 0);
+}
