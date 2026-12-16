@@ -1,8 +1,8 @@
 //! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
 //! Only a bounded subset is implemented. Unsupported calls stop the process.
 use crate::{
-    COUNTER_HZ, Error, HEAP, HEAP_SIZE, HID_SIZE, Life, MAX_THREADS, Object, Process, Result,
-    STACK_TOP, Thread,
+    COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, MAX_THREADS, Object, Process, Result, STACK_TOP,
+    Thread,
     handles::{CURRENT_PROCESS, CURRENT_THREAD},
     memory::{LIMIT, Permissions, State},
     service::Service,
@@ -333,36 +333,44 @@ impl Process {
                 _ => INVALID_HANDLE,
             },
             0x13 | 0x14 => {
-                if !matches!(self.objects.get(x[0] as u32), Some(Object::HidMemory)) {
-                    INVALID_HANDLE
-                } else if x[2] != HID_SIZE as u64 {
-                    INVALID_SIZE
-                } else if svc == 0x14 {
-                    if self.memory.unmap(x[1], x[2], State::Shared).is_ok() {
-                        self.services.mappings.retain(|p| *p != x[1]);
+                let shared = match self.objects.get(x[0] as u32) {
+                    Some(Object::HidMemory) => {
+                        Some((self.services.hid.as_slice(), &mut self.services.mappings))
+                    }
+                    Some(Object::TimeMemory) => Some((
+                        self.services.clock.shared_memory(),
+                        &mut self.services.time_pages,
+                    )),
+                    _ => None,
+                };
+                if let Some((image, maps)) = shared {
+                    if x[2] != image.len() as u64 {
+                        INVALID_SIZE
+                    } else if svc == 0x14 {
+                        if maps.contains(&x[1])
+                            && self.memory.unmap(x[1], x[2], State::Shared).is_ok()
+                        {
+                            maps.retain(|p| *p != x[1]);
+                            0
+                        } else {
+                            INVALID_MEMORY
+                        }
+                    } else if x[3] != 1 {
+                        PERMISSION
+                    } else if maps.len() >= 16 {
+                        OUT_OF_MEMORY
+                    } else if self
+                        .memory
+                        .map_image(x[1], image, x[2], State::Shared, Permissions::Read)
+                        .is_ok()
+                    {
+                        maps.push(x[1]);
                         0
                     } else {
                         INVALID_MEMORY
                     }
-                } else if x[3] != 1 {
-                    PERMISSION
-                } else if self.services.mappings.len() >= 16 {
-                    OUT_OF_MEMORY
-                } else if self
-                    .memory
-                    .map_image(
-                        x[1],
-                        &self.services.hid,
-                        x[2],
-                        State::Shared,
-                        Permissions::Read,
-                    )
-                    .is_ok()
-                {
-                    self.services.mappings.push(x[1]);
-                    0
                 } else {
-                    INVALID_MEMORY
+                    INVALID_HANDLE
                 }
             }
             0x15 => {

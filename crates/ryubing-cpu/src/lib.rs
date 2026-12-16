@@ -282,6 +282,13 @@ impl Cpu {
         if self.alu(op)
             || ryubing_cpu_vector::execute(op, &mut self.x, &mut self.vectors.v)
             || ryubing_cpu_packed::execute(op, &mut self.vectors.v)
+            || ryubing_cpu_convert::execute(
+                op,
+                &mut self.x,
+                &mut self.vectors.v,
+                self.fpcr,
+                &mut self.fpsr,
+            )
         {
             self.pc = next;
             return Outcome::Continue;

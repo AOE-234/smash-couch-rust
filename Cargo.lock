@@ -565,6 +565,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ryubing-accounts"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-applet"
 version = "0.1.0"
 
@@ -587,6 +591,10 @@ name = "ryubing-audio-out"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-clock"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-color"
 version = "0.1.0"
 dependencies = [
@@ -597,11 +605,16 @@ dependencies = [
 name = "ryubing-cpu"
 version = "0.1.0"
 dependencies = [
+ "ryubing-cpu-convert",
  "ryubing-cpu-float",
  "ryubing-cpu-packed",
  "ryubing-cpu-transfers",
  "ryubing-cpu-vector",
 ]
+
+[[package]]
+name = "ryubing-cpu-convert"
+version = "0.1.0"
 
 [[package]]
 name = "ryubing-cpu-float"
@@ -642,9 +655,11 @@ version = "0.1.0"
 name = "ryubing-horizon"
 version = "0.1.0"
 dependencies = [
+ "ryubing-accounts",
  "ryubing-applet",
  "ryubing-audio",
  "ryubing-audio-out",
+ "ryubing-clock",
  "ryubing-color",
  "ryubing-cpu",
  "ryubing-display",

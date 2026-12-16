@@ -76,3 +76,23 @@ fn later_refresh_does_not_override_an_expired_wait() {
         assert!(p.threads[0].waits.is_empty());
     }
 }
+
+#[test]
+fn the_time_page_cannot_be_unmapped_as_controller_memory() {
+    let mut p = load(&[0x14000000]);
+    let clock = p.objects.insert(Object::TimeMemory).unwrap();
+    let hid = p.objects.insert(Object::HidMemory).unwrap();
+    let at = 0x1_0000;
+    let perform = |proc: &mut Process, svc, handle, size| {
+        proc.threads[0].cpu.x[..4].copy_from_slice(&[u64::from(handle), at, size, 1]);
+        proc.supervise(0, svc).unwrap();
+        proc.threads[0].cpu.x[0]
+    };
+    assert_eq!(perform(&mut p, 0x13, clock, PAGE), 0);
+    assert_eq!(p.memory.query(at).permissions, Permissions::Read);
+    assert_eq!(p.memory.bytes::<4>(at).unwrap(), 1u32.to_le_bytes());
+    assert_ne!(perform(&mut p, 0x14, hid, HID_SIZE as u64), 0);
+    assert_eq!(p.memory.query(at).state, State::Shared);
+    assert_eq!(perform(&mut p, 0x14, clock, PAGE), 0);
+    assert_eq!(p.memory.query(at).state, State::Unmapped);
+}

@@ -91,6 +91,11 @@ pub struct Process {
 }
 impl Process {
     pub fn load(image: ProcessImage) -> Result<Self> {
+        Self::load_at(image, 0)
+    }
+    /// Supply the wall clock once. Guest time then advances solely from
+    /// the same elapsed-tick counter as sleep and scheduling.
+    pub fn load_at(image: ProcessImage, unix_seconds: i64) -> Result<Self> {
         let mut memory = AddressSpace::new();
         let mut base = CODE;
         let mut entry = None;
@@ -196,6 +201,8 @@ impl Process {
             exited: false,
         };
         this.services.applet.program_id = Some(title_id);
+        this.services.applet.user = Some(this.services.account.user_id());
+        this.services.clock = ryubing_clock::State::new(unix_seconds, *b"Smash Couch time");
         let handle = this.create_thread(pc, 0, STACK_TOP, priority, core)?;
         this.threads[0].cpu.x[1] = handle as u64;
         this.threads[0].life = Life::Ready;

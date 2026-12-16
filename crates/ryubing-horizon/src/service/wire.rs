@@ -54,9 +54,9 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         (Some(Application(am::ROOT)), 0) | (Some(AudioManager), 1 | 3) => {
             pid && copies == [CURRENT_PROCESS]
         }
-        (Some(Manager), 0) | (Some(Display(vi::Service::ApplicationDisplay)), 2020) => {
-            pid && copies.is_empty()
-        }
+        (Some(LocalUser(user::Service::Account)), 50 | 100 | 140 | 160)
+        | (Some(Manager), 0)
+        | (Some(Display(vi::Service::ApplicationDisplay)), 2020) => pid && copies.is_empty(),
         (Some(Hid), 0 | 100..=104 | 109) => copies.is_empty(),
         _ => handles.is_none(),
     };
@@ -67,6 +67,20 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
     let outputs = d.receive_list.entries().len().max(d.receive.len());
     let ok = match (service, cmd) {
         (Some(Hid), 102) => d.statics.len() == 1 && d.send.is_empty() && outputs == 0,
+        (Some(LocalUser(user::Service::Account)), 2 | 3 | 60 | 131 | 141)
+        | (Some(LocalUser(user::Service::Settings)), 1) => {
+            inputs == 0 && d.receive.is_empty() && d.receive_list.entries().len() == 1
+        }
+        (Some(LocalUser(user::Service::Profile)), 0) => {
+            inputs == 0
+                && d.receive.is_empty()
+                && d.receive_list.entries().len() == 1
+                && d.receive_list.entries()[0].size == user::USER_DATA_SIZE as u64
+        }
+        (Some(LocalUser(user::Service::Profile)), 11)
+        | (Some(LocalUser(user::Service::Settings)), 5 | 11) => {
+            inputs == 0 && d.receive_list.entries().is_empty() && d.receive.len() == 1
+        }
         (Some(Video), 0) => inputs == 1 && outputs == 0,
         (Some(Video), 1) => inputs <= 1 && outputs <= 1,
         (Some(Video), 11) => inputs <= 2 && outputs <= 1,
@@ -93,6 +107,10 @@ impl Services {
             (None, 0 | 2 | 3) => 0,
             (None, 1 | 4) => 4,
             (Some(Manager), 0) if tipc => 0,
+            (Some(LocalUser(s)), _) => {
+                user::inline_size(s, cmd).ok_or(Error::Service("profile and settings", cmd))?
+            }
+            (Some(Clock(s)), _) => time::inline_size(s, cmd).ok_or(Error::Service("clock", cmd))?,
             (Some(Manager), 0 | 1) => 8,
             (Some(Hid), 100 | 109) => 16,
             (Some(Hid), 0 | 101..=104) => 8,
@@ -115,7 +133,10 @@ impl Services {
         use Service::*;
         match (service, cmd) {
             (None, 1 | 2 | 4) => Some(true),
-            (Some(Manager), 1)
+            (Some(Clock(time::Service::Root)), 20) => Some(true),
+            (Some(Clock(time::Service::Root)), 0..=5)
+            | (Some(LocalUser(user::Service::Account)), 5)
+            | (Some(Manager), 1)
             | (Some(Hid), 0)
             | (Some(AudioManager), 1 | 3)
             | (Some(Display(vi::Service::Root)), 0)
@@ -154,7 +175,11 @@ impl Services {
         validate_handles(service, cmd, &req.descriptors)?;
         let size = self.request_size(service, cmd, tipc)?;
         let pointers = req.descriptors.receive_list.entries();
-        let np = if tipc { 0 } else { pointers.len() };
+        let fixed = matches!(
+            (service, cmd),
+            (Some(Service::LocalUser(user::Service::Profile)), 0)
+        );
+        let np = if tipc || fixed { 0 } else { pointers.len() };
         // Sixteen bytes of alignment allowance precede the CMIF header.
         // The domain envelope and variable-size output table are separate.
         let required = if tipc {
@@ -214,6 +239,8 @@ impl Services {
             (Some(Service::Manager | Service::HidResource), _) => 0,
             (Some(Service::Hid), 101) => 4,
             (Some(Service::Hid), _) => 0,
+            (Some(Service::LocalUser(user::Service::Profile)), 0 | 1) => user::PROFILE_BASE_SIZE,
+            (Some(Service::Clock(_)), _) => 32,
             (Some(Service::Video), 0) => 8,
             (Some(Service::Video), _) => 4,
             (Some(Service::AudioManager), 1 | 3) => 16,

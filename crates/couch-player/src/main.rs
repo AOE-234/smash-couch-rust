@@ -47,7 +47,8 @@ impl Player {
             }
             Launch::Standalone(file) => (None, launch::read_image(&file)?),
         };
-        let mut process = Process::load(image)?;
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let mut process = Process::load_at(image, epoch.as_secs().try_into()?)?;
         let hid = Hid::new();
         process.set_input(hid.bytes())?;
         Ok(Self {

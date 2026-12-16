@@ -736,3 +736,22 @@ fn scalar_arithmetic_and_flags_flow_through_the_dispatcher() {
     assert_eq!(c.x[5], u64::from(4f32.to_bits()));
     assert_eq!(c.vectors.v[0], u128::from(4f32.to_bits()));
 }
+
+#[test]
+fn conversions_and_packed_add_use_the_same_architectural_registers() {
+    let mut m = Ram::new();
+    // SCVTF D1,X0. FCVTZS X2,D1. ADD V5.16B,V3.16B,V4.16B.
+    for (i, op) in [0x9e620001, 0x9e780022, 0x4e248465].into_iter().enumerate() {
+        m.instruction(i * 4, op);
+    }
+    let mut cpu = Cpu::new();
+    cpu.x[0] = (-217i64) as u64;
+    cpu.vectors.v[3] = u128::from_le_bytes([250u8; 16]);
+    cpu.vectors.v[4] = u128::from_le_bytes([9u8; 16]);
+    for _ in 0..3 {
+        assert!(matches!(cpu.step(&mut m), Outcome::Continue))
+    }
+    assert_eq!(cpu.vectors.v[1], u128::from((-217.0f64).to_bits()));
+    assert_eq!(cpu.x[2], cpu.x[0]);
+    assert_eq!(cpu.vectors.v[5].to_le_bytes(), [3; 16]);
+}

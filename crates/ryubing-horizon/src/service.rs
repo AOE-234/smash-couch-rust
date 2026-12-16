@@ -9,8 +9,10 @@ use crate::{
     handles::{CURRENT_PROCESS, Handles},
     memory::{AddressSpace, Permissions},
 };
+use ryubing_accounts as user;
 use ryubing_applet as am;
 use ryubing_audio_out as audio;
+use ryubing_clock as time;
 use ryubing_cpu::Memory;
 use ryubing_display as vi;
 use ryubing_ipc::{Handles as Wire, Reply, Request, RequestKind};
@@ -23,6 +25,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Service {
     Manager,
+    LocalUser(user::Service),
+    Clock(time::Service),
     Hid,
     HidResource,
     Application(am::Service),
@@ -44,6 +48,7 @@ pub(super) enum Object {
     Channel(Service),
     Domain(Rc<RefCell<Domain>>),
     HidMemory,
+    TimeMemory,
     Transfer {
         start: u64,
         size: u64,
@@ -79,6 +84,9 @@ impl Domain {
 
 pub(super) struct Services {
     pub hid: Vec<u8>,
+    pub clock: time::State,
+    pub time_pages: Vec<u64>,
+    pub account: user::State,
     pub mappings: Vec<u64>,
     pub style: u32,
     pub ids: Vec<u32>,
@@ -183,6 +191,9 @@ impl Services {
     pub fn new() -> Self {
         Self {
             hid: vec![0; HID_SIZE],
+            clock: time::State::new(0, *b"Smash Couch time"),
+            time_pages: vec![],
+            account: user::State::default(),
             mappings: vec![],
             style: ryubing_hid::DEFAULT_STYLE_MASK,
             ids: (0..8).collect(),
@@ -269,6 +280,9 @@ impl Services {
                     }
                     Answer::child(match &name[..n] {
                         b"nvdrv" => Service::Video,
+                        b"acc:u0" => Service::LocalUser(user::Service::Account),
+                        b"set" => Service::LocalUser(user::Service::Settings),
+                        b"time:u" => Service::Clock(time::Service::Root),
                         b"hid" => Service::Hid,
                         b"appletOE" => Service::Application(am::ROOT),
                         b"vi:u" => Service::Display(vi::Service::Root),
@@ -279,6 +293,45 @@ impl Services {
                 _ => return Err(Error::Service("service manager", cmd)),
             },
             Service::Video => self.video(call, objects)?,
+            Service::LocalUser(s) => {
+                if call
+                    .req
+                    .descriptors
+                    .output_buffer(0)
+                    .is_some_and(|(_, n)| n > user::MAX_IMAGE_BYTES as u64)
+                {
+                    return Err(Error::Resource);
+                }
+                let cap = call.capacity(0, user::MAX_IMAGE_BYTES)?;
+                let reply = self.account.dispatch(s, cmd, &call.req.data, cap);
+                match reply.code {
+                    user::MALFORMED_REQUEST => return Err(Error::Ipc),
+                    user::UNSUPPORTED => return Err(Error::Service("profile and settings", cmd)),
+                    user::STORAGE_UNAVAILABLE => return Err(Error::Resource),
+                    _ => {}
+                }
+                call.put(0, &reply.buffer)?;
+                Answer {
+                    code: reply.code,
+                    data: reply.data,
+                    child: reply
+                        .child
+                        .map(|id| Object::Channel(Service::LocalUser(id))),
+                }
+            }
+            Service::Clock(s) => {
+                let reply = self.clock.dispatch(s, cmd, &call.req.data, call.counter);
+                let child = if reply.shared_memory {
+                    Some(Object::TimeMemory)
+                } else {
+                    reply.child.map(|id| Object::Channel(Service::Clock(id)))
+                };
+                Answer {
+                    code: reply.code,
+                    data: reply.data,
+                    child,
+                }
+            }
             Service::Hid => match cmd {
                 0 => Answer::child(Service::HidResource),
                 100 => {
@@ -435,7 +488,10 @@ impl Services {
                 reply.objects.push(id);
                 inserted_domain = Some((Rc::clone(d), id, *service));
             } else {
-                let copy = matches!(object, Object::HidMemory | Object::Signal(_));
+                let copy = matches!(
+                    object,
+                    Object::HidMemory | Object::TimeMemory | Object::Signal(_)
+                );
                 let Some(id) = objects.insert(object.clone()) else {
                     if let Object::Channel(service) = object {
                         self.dispose(objects, service);
@@ -507,6 +563,63 @@ mod tests {
             .route(table, &mut AddressSpace::new(), channel, tls, &raw, 0)
             .unwrap();
         Response::decode(&result, tls, domain, n).unwrap()
+    }
+    #[test]
+    fn get_service_and_account_return_a_consistent_offline_identity() {
+        let mut s = Services::new();
+        let mut table = Handles::new(8).unwrap();
+        let root = table.insert(Object::Channel(Service::Manager)).unwrap();
+        let child = call(
+            &mut s,
+            &mut table,
+            root,
+            Command {
+                command_id: 1,
+                data: b"acc:u0\0\0".to_vec(),
+                ..Default::default()
+            },
+            0,
+        )
+        .handles()
+        .unwrap()
+        .moved[0];
+        let user = call(
+            &mut s,
+            &mut table,
+            child,
+            Command {
+                command_id: 4,
+                ..Default::default()
+            },
+            16,
+        );
+        assert_eq!(user.data, s.account.user_id());
+        let profile = call(
+            &mut s,
+            &mut table,
+            child,
+            Command {
+                command_id: 5,
+                data: user.data,
+                ..Default::default()
+            },
+            0,
+        )
+        .handles()
+        .unwrap()
+        .moved[0];
+        let info = call(
+            &mut s,
+            &mut table,
+            profile,
+            Command {
+                command_id: 1,
+                ..Default::default()
+            },
+            user::PROFILE_BASE_SIZE,
+        );
+        assert_eq!(&info.data[..16], &s.account.user_id());
+        assert_eq!(&info.data[24..33], b"RyuPlayer");
     }
     #[test]
     fn domain_children_and_copied_shared_memory_use_separate_namespaces() {
