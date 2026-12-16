@@ -647,6 +647,10 @@ name = "ryubing-audio"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-audio-config"
+version = "0.1.0"
+
+[[package]]
 name = "ryubing-audio-mac"
 version = "0.1.0"
 dependencies = [
