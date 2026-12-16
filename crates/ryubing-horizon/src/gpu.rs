@@ -37,7 +37,11 @@ pub fn authorized(memory: &AddressSpace, b: Backing) -> bool {
     let Some(end) = b.object_base.checked_add(u64::from(b.object_size)) else {
         return false;
     };
-    if b.size == 0
+    // nvMapCreate uses heap zero and the low bit for CPU cacheability.
+    // Guest pages are always coherent in this interpreter.
+    if b.heap_mask != 0
+        || b.flags & !1 != 0
+        || b.size == 0
         || b.address < b.object_base
         || b.address.checked_add(b.size).is_none_or(|p| p > end)
     {
@@ -59,7 +63,21 @@ pub fn authorized(memory: &AddressSpace, b: Backing) -> bool {
             .is_ok()
 }
 
+/// Every entry in the same submission draws from the same finite budget.
+pub(crate) struct Work {
+    steps: usize,
+    transfers: std::cell::Cell<usize>,
+}
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            steps: fifo::MAX_BATCH_STEPS,
+            transfers: std::cell::Cell::new(96 * 1024 * 1024),
+        }
+    }
+}
 struct Mmu<'a> {
+    transfers: &'a std::cell::Cell<usize>,
     driver: &'a Driver,
     memory: &'a mut AddressSpace,
     timestamp: u64,
@@ -77,7 +95,32 @@ impl Mmu<'_> {
 }
 impl dma::GuestMemory for Mmu<'_> {
     fn check(&self, address: u64, len: usize, access: dma::Access) -> dma::Result<()> {
+        // Each fragment also carries a small fixed translation cost. The
+        // checks are done before a transfer mutates any guest page.
+        self.transfers.set(
+            self.transfers
+                .get()
+                .checked_sub(len.saturating_add(16))
+                .ok_or(dma::Error::Limit)?,
+        );
         self.access(address, len, access).map(|_| ())
+    }
+    fn check_copy(&self, src: std::ops::Range<u64>, dst: std::ops::Range<u64>) -> dma::Result<()> {
+        let mapped = |r: std::ops::Range<u64>, access| {
+            let size = r.end.checked_sub(r.start).ok_or(dma::Error::Address)?;
+            let start = self.access(
+                r.start,
+                usize::try_from(size).map_err(|_| dma::Error::Size)?,
+                access,
+            )?;
+            Ok::<_, dma::Error>(start..start.checked_add(size).ok_or(dma::Error::Address)?)
+        };
+        let a = mapped(src, dma::Access::Read)?;
+        let b = mapped(dst, dma::Access::Write)?;
+        if a.start < b.end && b.start < a.end {
+            return Err(dma::Error::Overlap);
+        }
+        Ok(())
     }
     fn read(&mut self, address: u64, out: &mut [u8]) -> dma::Result<()> {
         let at = self.access(address, out.len(), dma::Access::Read)?;
@@ -114,6 +157,8 @@ type Upload = dma::InlineToMemory<Box<[u8]>>;
 struct Devices<'a> {
     mmu: Mmu<'a>,
     transfer: &'a mut dma::Dma,
+    copy: &'a mut ryubing_twod::TwoD,
+    color: &'a mut ryubing_color::ThreeD,
     inline: &'a mut Upload,
     classes: &'a mut [u32; 8],
 }
@@ -124,6 +169,11 @@ impl Bus for Devices<'_> {
     fn read(&mut self, engine: Engine, offset: u32) -> fifo::Result<u32> {
         match engine {
             Engine::Dma => self.transfer.read(offset).map_err(convert),
+            Engine::TwoD => self
+                .copy
+                .read(offset)
+                .map_err(|_| fifo::Error::Bus("Unsupported 2D register.")),
+            Engine::ThreeD => self.color.read(offset).map_err(convert),
             Engine::InlineToMemory => self.inline.read(offset).map_err(convert),
             _ => Err(fifo::Error::Bus("Unknown GPU read.")),
         }
@@ -145,22 +195,30 @@ impl Bus for Devices<'_> {
                 Ok(())
             }
             Engine::Fifo if offset == 0x100 => Ok(()), // NoOperation
-            Engine::ThreeD => Err(fifo::Error::Bus("The 3D draw engine is incomplete.")),
+            Engine::ThreeD => self.color.write(offset, value, &mut self.mmu).map_err(|_| {
+                fifo::Error::Bus("The requested 3D operation or color target is unavailable.")
+            }),
             Engine::Compute => Err(fifo::Error::Bus("Compute dispatch is incomplete.")),
-            Engine::TwoD => Err(fifo::Error::Bus("The 2D engine is incomplete.")),
+            Engine::TwoD => self
+                .copy
+                .write(offset, value, &mut self.mmu)
+                .map_err(|_| fifo::Error::Bus("Unsupported 2D copy or surface layout.")),
             _ => Err(fifo::Error::Bus(
                 "That FIFO synchronization command is not available.",
             )),
         }
     }
     fn inline_data(&mut self, engine: Engine, words: &[u32]) -> fifo::Result<()> {
-        if engine != Engine::InlineToMemory {
-            return Err(fifo::Error::Bus("This engine cannot stream data yet."));
+        let used = match engine {
+            Engine::InlineToMemory => self.inline.load_inline_data(words, &mut self.mmu),
+            Engine::ThreeD => self.color.load_inline_data(words, &mut self.mmu),
+            _ => return Err(fifo::Error::Bus("This engine cannot stream data yet.")),
         }
-        self.inline
-            .load_inline_data(words, &mut self.mmu)
-            .map(|_| ())
-            .map_err(convert)
+        .map_err(convert)?;
+        if used != words.len() {
+            return Err(fifo::Error::Bus("The upload had extra command words."));
+        }
+        Ok(())
     }
 }
 
@@ -168,6 +226,8 @@ impl Bus for Devices<'_> {
 pub struct Channel {
     processor: fifo::Processor,
     transfer: dma::Dma,
+    copy: ryubing_twod::TwoD,
+    color: ryubing_color::ThreeD,
     inline: Upload,
     classes: [u32; 8],
 }
@@ -181,17 +241,20 @@ impl Channel {
     pub fn new() -> Result<Self> {
         Ok(Self {
             processor: fifo::Processor::new()?,
+            copy: ryubing_twod::TwoD::new(MAX_TRANSFER as u64),
+            color: ryubing_color::ThreeD::new(MAX_TRANSFER as u64),
             transfer: dma::Dma::new(MAX_TRANSFER as u64),
             inline: Upload::new(bytes(MAX_INLINE)?.into_boxed_slice()),
             classes: [0; 8],
         })
     }
-    pub fn submit(
+    pub(crate) fn submit(
         &mut self,
         driver: &Driver,
         memory: &mut AddressSpace,
         entry: GpfifoEntry,
         counter: u64,
+        work: &mut Work,
     ) -> Result<()> {
         if entry.words() as usize > fifo::MAX_BATCH_WORDS {
             return Err(Error::Limit);
@@ -213,6 +276,7 @@ impl Channel {
         // The 19.2 MHz kernel clock times 32 matches GpuContext's 384/625
         // ticks per nanosecond. The optional fast-GPU-time mode is off.
         let mmu = Mmu {
+            transfers: &work.transfers,
             driver,
             memory,
             timestamp: counter.saturating_mul(32),
@@ -220,11 +284,13 @@ impl Channel {
         let mut bus = Devices {
             mmu,
             transfer: &mut self.transfer,
+            color: &mut self.color,
+            copy: &mut self.copy,
             inline: &mut self.inline,
             classes: &mut self.classes,
         };
         self.processor
-            .process(&mut bus, entry.gpu_address(), &words)?;
+            .process_bounded(&mut bus, entry.gpu_address(), &words, &mut work.steps)?;
         Ok(())
     }
 }
@@ -344,6 +410,172 @@ mod tests {
     use super::*;
     use crate::memory::PAGE;
     #[test]
+    fn overlapping_translated_mappings_cannot_corrupt_a_copy() {
+        use dma::dma::*;
+        use ryubing_nvmap::{Allocation, MapRequest};
+        let mut m = AddressSpace::new();
+        m.map(PAGE, PAGE * 2, State::Heap, Permissions::ReadWrite)
+            .unwrap();
+        m.write(PAGE, &[3; 4096]).unwrap();
+        let mut d = Driver::new();
+        let handle = d.create((PAGE * 2) as u32).unwrap();
+        let valid = |b| authorized(&m, b);
+        d.alloc(
+            Allocation {
+                handle,
+                heap_mask: 0,
+                flags: 0,
+                align: 0,
+                kind: 0,
+                address: PAGE,
+            },
+            valid,
+        )
+        .unwrap();
+        let r = MapRequest {
+            flags: 0,
+            kind: 0,
+            handle,
+            page_size: 4096,
+            buffer_offset: 0,
+            mapping_size: 2 * PAGE,
+            offset: 0,
+        };
+        let a = d.map(r, valid).unwrap();
+        let b = d.map(r, valid).unwrap() + 8;
+        assert!(a + PAGE <= b);
+        let work = Work::default();
+        let mut mem = Mmu {
+            driver: &d,
+            memory: &mut m,
+            timestamp: 0,
+            transfers: &work.transfers,
+        };
+        let mut dev = dma::Dma::new(PAGE);
+        for (index, v) in [
+            (IN_UPPER, (a >> 32) as u32),
+            (IN_LOWER, a as u32),
+            (OUT_UPPER, (b >> 32) as u32),
+            (OUT_LOWER, b as u32),
+            (LINE_LENGTH, PAGE as u32),
+        ] {
+            dev.write(index, v, &mut mem).unwrap();
+        }
+        assert_eq!(dev.write(LAUNCH, 1, &mut mem), Err(dma::Error::Overlap));
+        assert_eq!(m.bytes::<1>(2 * PAGE).unwrap(), [0]);
+    }
+    #[test]
+    fn fifo_clears_and_copies_rgba_without_accessing_a_host_device() {
+        use ryubing_nvmap::{Allocation, MapRequest};
+        let mut memory = AddressSpace::new();
+        let total = PAGE * 3;
+        memory
+            .map(PAGE, total, State::Heap, Permissions::ReadWrite)
+            .unwrap();
+        let mut driver = Driver::new();
+        let handle = driver.create(total as u32).unwrap();
+        let valid = |b| authorized(&memory, b);
+        driver
+            .alloc(
+                Allocation {
+                    handle,
+                    heap_mask: 0,
+                    flags: 1,
+                    align: 0,
+                    kind: 0,
+                    address: PAGE,
+                },
+                valid,
+            )
+            .unwrap();
+        let base = driver
+            .map(
+                MapRequest {
+                    flags: 0,
+                    kind: 0,
+                    handle,
+                    page_size: 4096,
+                    buffer_offset: 0,
+                    mapping_size: total,
+                    offset: 0,
+                },
+                valid,
+            )
+            .unwrap();
+        let src = base + PAGE;
+        let dst = base + 2 * PAGE;
+        let mut words = Vec::new();
+        let mut packet = |sub: u32, offset: u32, value: u32| {
+            words.extend_from_slice(
+                &((1u32 << 29) | (1 << 16) | (sub << 13) | (offset >> 2)).to_le_bytes(),
+            );
+            words.extend_from_slice(&value.to_le_bytes());
+        };
+        // One RGBA8 pixel, guest 3D clear on subchannel zero.
+        for (reg, value) in [
+            (0x37c, 1),
+            (0x800, (src >> 32) as u32),
+            (0x804, src as u32),
+            (0x808, 4),
+            (0x80c, 1),
+            (0x810, 0xd5),
+            (0x814, 0x1000),
+            (0x818, 1),
+            (0xd80, 1f32.to_bits()),
+            (0xd84, 0.5f32.to_bits()),
+            (0xd88, 0.25f32.to_bits()),
+            (0xd8c, 1f32.to_bits()),
+            (0xff4, 1 << 16),
+            (0xff8, 1 << 16),
+            (0x19d0, 0x3c),
+        ] {
+            packet(0, reg, value)
+        }
+        // The 2D engine sees four R8 bytes and moves them to page three.
+        for (reg, value) in [
+            (0x200, 0xf3),
+            (0x204, 1),
+            (0x20c, 1),
+            (0x214, 4),
+            (0x218, 4),
+            (0x21c, 1),
+            (0x220, (dst >> 32) as u32),
+            (0x224, dst as u32),
+            (0x230, 0xf3),
+            (0x234, 1),
+            (0x23c, 1),
+            (0x244, 4),
+            (0x248, 4),
+            (0x24c, 1),
+            (0x250, (src >> 32) as u32),
+            (0x254, src as u32),
+            (0x2ac, 3),
+            (0x8b8, 4),
+            (0x8bc, 1),
+            (0x8c4, 1),
+            (0x8cc, 1),
+            (0x8dc, 0),
+        ] {
+            packet(3, reg, value)
+        }
+        memory.write(PAGE, &words).unwrap();
+        let entry = GpfifoEntry(base | ((words.len() as u64 / 4) << 42));
+        let mut channel = Channel::new().unwrap();
+        let mut work = Work {
+            steps: words.len() / 4,
+            ..Work::default()
+        };
+        channel
+            .submit(&driver, &mut memory, entry, 0, &mut work)
+            .unwrap();
+        assert_eq!(memory.bytes::<4>(2 * PAGE).unwrap(), [255, 128, 64, 255]);
+        assert_eq!(memory.bytes::<4>(3 * PAGE).unwrap(), [255, 128, 64, 255]);
+        assert!(matches!(
+            channel.submit(&driver, &mut memory, entry, 0, &mut work),
+            Err(Error::Fifo(fifo::Error::InstructionLimit))
+        ));
+    }
+    #[test]
     fn authorizes_whole_writable_objects_only() {
         let mut memory = AddressSpace::new();
         memory
@@ -359,6 +591,9 @@ mod tests {
             flags: 0,
         };
         assert!(authorized(&memory, b));
+        assert!(authorized(&memory, Backing { flags: 1, ..b }));
+        assert!(!authorized(&memory, Backing { flags: 2, ..b }));
+        assert!(!authorized(&memory, Backing { heap_mask: 1, ..b }));
         memory.protect(PAGE * 2, PAGE, Permissions::Read).unwrap();
         assert!(!authorized(&memory, b));
         assert!(!authorized(

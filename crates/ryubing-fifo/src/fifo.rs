@@ -109,6 +109,18 @@ impl Processor {
     /// Incomplete packets remain active for the following call.
     /// Successful writes are not rolled back after a later error.
     pub fn process<B: Bus>(&mut self, bus: &mut B, base_gpu_va: u64, words: &[u32]) -> Result<()> {
+        let mut steps = MAX_BATCH_STEPS;
+        self.process_bounded(bus, base_gpu_va, words, &mut steps)
+    }
+    /// One ioctl can contain many command lists. Its caller shares this
+    /// counter across all of them, including uploaded macro execution.
+    pub fn process_bounded<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        base_gpu_va: u64,
+        words: &[u32],
+        budget: &mut usize,
+    ) -> Result<()> {
         if words.len() > MAX_BATCH_WORDS {
             return Err(Error::BatchTooLarge);
         }
@@ -125,7 +137,9 @@ impl Processor {
         }
 
         let mut index = 0usize;
-        let mut budget = MAX_BATCH_STEPS;
+        *budget = budget
+            .checked_sub(words.len())
+            .ok_or(Error::InstructionLimit)?;
 
         while index < words.len() {
             let word = words[index];
@@ -173,7 +187,7 @@ impl Processor {
                     word,
                     self.dma.subchannel,
                     self.dma.remaining == 1,
-                    &mut budget,
+                    budget,
                 )?;
 
                 self.dma.advance()?;
@@ -216,7 +230,7 @@ impl Processor {
                             header.count,
                             header.subchannel,
                             true,
-                            &mut budget,
+                            budget,
                         )?;
                     }
                     // The processor ignores secondary

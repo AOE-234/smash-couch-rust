@@ -587,12 +587,29 @@ name = "ryubing-audio-out"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-color"
+version = "0.1.0"
+dependencies = [
+ "ryubing-dma",
+]
+
+[[package]]
 name = "ryubing-cpu"
 version = "0.1.0"
 dependencies = [
+ "ryubing-cpu-float",
+ "ryubing-cpu-packed",
  "ryubing-cpu-transfers",
  "ryubing-cpu-vector",
 ]
+
+[[package]]
+name = "ryubing-cpu-float"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-cpu-packed"
+version = "0.1.0"
 
 [[package]]
 name = "ryubing-cpu-transfers"
@@ -628,6 +645,7 @@ dependencies = [
  "ryubing-applet",
  "ryubing-audio",
  "ryubing-audio-out",
+ "ryubing-color",
  "ryubing-cpu",
  "ryubing-display",
  "ryubing-dma",
@@ -639,6 +657,7 @@ dependencies = [
  "ryubing-nvmap",
  "ryubing-surface",
  "ryubing-texture",
+ "ryubing-twod",
  "thiserror",
 ]
 
@@ -690,6 +709,13 @@ version = "0.1.0"
 [[package]]
 name = "ryubing-texture"
 version = "0.1.0"
+
+[[package]]
+name = "ryubing-twod"
+version = "0.1.0"
+dependencies = [
+ "ryubing-dma",
+]
 
 [[package]]
 name = "serde"

@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-color"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Maxwell color clear methods and guest memory writes."
+
+[dependencies]
+ryubing-dma = { path = "../ryubing-dma" }

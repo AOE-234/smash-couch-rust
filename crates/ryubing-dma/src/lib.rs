@@ -141,6 +141,11 @@ impl std::error::Error for Error {}
 /// A late backend failure can leave earlier writes visible. No rollback is
 /// attempted. Completion is issued only after successful data transfer.
 pub trait GuestMemory {
+    /// Linear memory has no aliases. A virtual memory backend must also
+    /// validate both translated spans before the first chunk is written.
+    fn check_copy(&self, _source: Range<u64>, _target: Range<u64>) -> Result<()> {
+        Ok(())
+    }
     fn check(&self, address: u64, len: usize, access: Access) -> Result<()>;
     fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()>;
     fn write(&mut self, address: u64, data: &[u8]) -> Result<()>;
@@ -719,6 +724,7 @@ impl Dma {
                 b.end = b.end.div_ceil(512) * 512;
             }
             disjoint(&a, &b)?;
+            mem.check_copy(a, b)?;
             return Ok(Transfer::Buffer {
                 src,
                 dst,
@@ -753,6 +759,7 @@ impl Dma {
         let b = dst.bounds(dr, rows)?;
         if map.reads_source() {
             disjoint(&a, &b)?;
+            mem.check_copy(a, b)?;
         }
         Ok(Transfer::Rect {
             src,

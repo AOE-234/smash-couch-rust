@@ -20,6 +20,7 @@ struct Context<'a> {
     channel: &'a mut Option<Channel>,
     counter: u64,
     failure: Option<gpu::Error>,
+    work: gpu::Work,
 }
 impl nv::Host for Context<'_> {
     fn initialize(&mut self, size: u32) -> Nv<NonZeroU64> {
@@ -31,13 +32,16 @@ impl nv::Host for Context<'_> {
     fn valid(&self, b: Backing) -> bool {
         gpu::authorized(self.memory, b)
     }
+    fn close_channel(&mut self) {
+        *self.channel = None;
+    }
     fn submit(&mut self, driver: &Driver, entry: GpfifoEntry) -> Nv<()> {
         if self.channel.is_none() {
             *self.channel = Some(Channel::new().map_err(|_| NvResult::InsufficientMemory)?)
         }
         let channel = self.channel.as_mut().ok_or(NvResult::InvalidState)?;
         channel
-            .submit(driver, self.memory, entry, self.counter)
+            .submit(driver, self.memory, entry, self.counter, &mut self.work)
             .map_err(|e| {
                 self.failure = Some(e);
                 NvResult::NotSupported
@@ -87,6 +91,7 @@ impl Services {
             channel: &mut self.video.channel,
             counter: call.counter,
             failure: None,
+            work: gpu::Work::default(),
         };
         let result = self
             .video

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 license = "MIT"
-description = "Portable checked AArch64 integer interpreter derived from ARMeilleure"
+description = "Portable checked AArch64 interpreter derived from ARMeilleure"
 
 [lib]
 name = "ryubing_cpu"
@@ -14,3 +14,5 @@ path = "src/lib.rs"
 [dependencies]
 ryubing-cpu-transfers = { path = "../ryubing-cpu-transfers" }
 ryubing-cpu-vector = { path = "../ryubing-cpu-vector" }
+ryubing-cpu-float = {path = "../ryubing-cpu-float"}
+ryubing-cpu-packed = {path = "../ryubing-cpu-packed"}

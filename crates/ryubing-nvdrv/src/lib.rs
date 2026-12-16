@@ -62,6 +62,9 @@ pub trait Host {
     /// Authorize the entire interval, including ownership, heap, flags and access.
     fn valid(&self, backing: Backing) -> bool;
 
+    /// Closing a GPU descriptor discards its unfinished command packets.
+    fn close_channel(&mut self) {}
+
     /// Complete one transfer synchronously. Validate all secondary accesses.
     /// Return an error for unsupported commands. Earlier transfers stay committed.
     fn submit(&mut self, driver: &Driver, entry: GpfifoEntry) -> Nv<()>;
@@ -146,7 +149,9 @@ impl NvDrv {
             }
             2 if b == Buffers::default() => word(data).and_then(|id| {
                 let id = id as i32;
-                self.file(id)?;
+                if matches!(self.file(id)?, File::Gpu { .. }) {
+                    host.close_channel();
+                }
                 self.files.remove(&id);
                 Ok(())
             }),
@@ -196,7 +201,12 @@ impl NvDrv {
                 }
                 File::AsGpu
             }
-            b"/dev/nvhost-gpu" => File::Gpu { bound: None },
+            b"/dev/nvhost-gpu" => {
+                if self.files.values().any(|v| matches!(v, File::Gpu { .. })) {
+                    return Err(Busy);
+                }
+                File::Gpu { bound: None }
+            }
             b"/dev/nvhost-ctrl-gpu" => File::CtrlGpu,
             b"/dev/nvhost-ctrl" => File::Ctrl,
             b"/dev/nvhost-vic" => File::Vic,
@@ -208,6 +218,9 @@ impl NvDrv {
         };
 
         // Never recycle a descriptor into an old channel binding.
+        if self.files.len() >= 128 {
+            return Err(ResourceError);
+        }
         let fd = self.last_fd.checked_add(1).ok_or(FileOperationFailed)?;
         self.files.insert(fd, file);
         self.last_fd = fd;
@@ -393,7 +406,7 @@ impl NvDrv {
         if flags & !HW_FORMAT != 0 {
             return Err(NotSupported);
         }
-        if entries().len() == 0 {
+        if entries().len() == 0 || entries().len() > 1024 {
             return Err(InvalidSize);
         }
         if bound.and_then(|id| self.files.get(&id)) != Some(&File::AsGpu) {
@@ -411,7 +424,11 @@ impl NvDrv {
         };
 
         // Reject malformed batches before the first transfer.
+        let mut words_left = 1_048_576usize;
         for entry in entries() {
+            words_left = words_left
+                .checked_sub(entry.words() as usize)
+                .ok_or(InvalidSize)?;
             validate(host, entry)?;
         }
 
@@ -546,6 +563,7 @@ mod tests {
         seen: Vec<(u64, u32)>,
         fail_at: Option<u64>,
         revoked: bool,
+        resets: u32,
     }
 
     impl Host for Memory {
@@ -566,6 +584,9 @@ mod tests {
                     .is_some_and(|end| end <= 0xa000)
         }
 
+        fn close_channel(&mut self) {
+            self.resets += 1;
+        }
         fn submit(&mut self, driver: &Driver, entry: GpfifoEntry) -> Nv<()> {
             let addr = entry.translate(driver, |r| self.valid(r))?.cpu_address;
             if self.fail_at == Some(addr) {
@@ -652,6 +673,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_channel_is_exclusive_and_reopening_starts_fresh() {
+        let mut g = Guest::init();
+        let path = b"/dev/nvhost-gpu";
+        let first = g.open(path);
+        let busy = g.send(
+            0,
+            &[],
+            Buffers {
+                input: path,
+                ..Default::default()
+            },
+        );
+        assert_eq!(word(&busy.inline[4..]).unwrap(), Busy as u32);
+        assert_eq!(g.mem.resets, 0);
+        success(g.send(2, &[first], Buffers::default()));
+        assert_eq!(g.mem.resets, 1);
+        assert_ne!(g.open(path), first);
+    }
     #[test]
     fn lifecycle_and_shapes() {
         let mut g = Guest::default();

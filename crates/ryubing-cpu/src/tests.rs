@@ -1,7 +1,4 @@
-//! Deferred unit tests.
-//!
-//! These tests have not been executed.
-
+//! Small synthetic programs with explicit memory and register outcomes.
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,4 +711,28 @@ fn one_cpu_uses_the_same_memory_for_scalar_vector_and_exclusive_transfers() {
     assert!(cpu.vectors.has_exclusive());
     assert_eq!(cpu.step(&mut ram), Outcome::Continue);
     assert!(!cpu.vectors.has_exclusive());
+}
+#[test]
+fn scalar_arithmetic_and_flags_flow_through_the_dispatcher() {
+    let mut m = Ram::new();
+    // FADD S0,S1,S2. FCMP S0,S3. CSET W4,EQ. FMOV W5,S0.
+    for (i, op) in [0x1e22_2820, 0x1e23_2000, 0x1a9f_17e4, 0x1e26_0005]
+        .into_iter()
+        .enumerate()
+    {
+        m.instruction(i * 4, op);
+    }
+    let mut c = Cpu::new();
+    c.vectors.v[0] = u128::MAX;
+    c.vectors.v[1] = 1.25f32.to_bits().into();
+    c.vectors.v[2] = 2.75f32.to_bits().into();
+    c.vectors.v[3] = 4.0f32.to_bits().into();
+    for _ in 0..4 {
+        assert!(matches!(c.step(&mut m), Outcome::Continue));
+    }
+    assert_eq!(c.pc, 16);
+    assert_eq!(c.nzcv.bits(), 6);
+    assert_eq!(c.x[4], 1);
+    assert_eq!(c.x[5], u64::from(4f32.to_bits()));
+    assert_eq!(c.vectors.v[0], u128::from(4f32.to_bits()));
 }

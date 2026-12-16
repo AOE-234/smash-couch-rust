@@ -15,6 +15,10 @@
 
 use std::collections::BTreeMap;
 
+/// These tables hold guest-selected metadata independently of page memory.
+const MAX_OBJECTS: usize = 4096;
+const MAX_REGIONS: usize = 8192;
+const MAX_KIND_BOUNDARIES: usize = 16384;
 pub const PAGE: u64 = 0x1000;
 pub const BIG_PAGE: u64 = 0x10000;
 pub const VA_START: u64 = 0x1_0000_0000;
@@ -311,6 +315,9 @@ impl Driver {
     }
 
     pub fn create(&mut self, size: u32) -> Result<Handle> {
+        if self.objects.len() >= MAX_OBJECTS {
+            return Err(OutOfMemory);
+        }
         if size == 0 {
             return Err(InvalidInput);
         }
@@ -439,6 +446,9 @@ impl Driver {
         if flags & !FIXED_OFFSET != 0 {
             return Err(InvalidInput);
         }
+        if self.reservations.len() >= MAX_REGIONS {
+            return Err(OutOfMemory);
+        }
         let size = space_size(pages, page)?;
         let unit = u64::from(page);
         let offset = if flags & FIXED_OFFSET != 0 {
@@ -533,6 +543,9 @@ impl Driver {
             return Err(InvalidAddress);
         }
 
+        if self.mappings.len() >= MAX_REGIONS {
+            return Err(OutOfMemory);
+        }
         let dynamic = request.flags & FIXED_OFFSET == 0;
         let offset = if dynamic {
             // MapBufferEx uses pageSize for dynamic VA alignment.
@@ -609,6 +622,11 @@ impl Driver {
         } else {
             None
         };
+        let erased = self.kinds.range(start..limit).count();
+        let extra = usize::from(after.is_some() && !self.kinds.contains_key(&limit));
+        if self.kinds.len() - erased + 1 + extra > MAX_KIND_BOUNDARIES {
+            return Err(OutOfMemory);
+        }
         self.kinds.retain(|&at, _| at < start || at >= limit);
         self.kinds.insert(start, kind);
         if let Some(previous) = after {
@@ -692,6 +710,10 @@ impl Driver {
             staged.insert(offset, mapping);
         }
 
+        let removed = staged.values().filter(|m| m.handle == 0).count();
+        if self.mappings.len() - removed + (staged.len() - removed) > MAX_REGIONS {
+            return Err(OutOfMemory);
+        }
         for (offset, mapping) in staged {
             if mapping.handle == 0 {
                 self.remove_mapping(mapping)?;
@@ -1160,6 +1182,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn metadata_alone_cannot_grow_indefinitely() {
+        let mut d = Driver::new();
+        let first = d.create(1).unwrap();
+        for _ in 1..MAX_OBJECTS {
+            d.create(1).unwrap();
+        }
+        assert_eq!(d.create(1), Err(OutOfMemory));
+        assert!(d.object(first).is_ok());
+    }
     #[test]
     fn object_identity_and_lifetime() {
         let (mut d, h) = allocated(0x1001);

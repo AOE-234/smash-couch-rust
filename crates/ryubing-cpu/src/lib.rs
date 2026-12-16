@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Portable AArch64 integer interpreter.
+//! Portable AArch64 interpreter.
 //!
 //! Derived from the ARMeilleure source.
 //! See README.md for the source mapping and supported subset.
@@ -279,11 +279,27 @@ impl Cpu {
             return Outcome::Continue;
         }
 
-        if self.alu(op) || ryubing_cpu_vector::execute(op, &mut self.x, &mut self.vectors.v) {
+        if self.alu(op)
+            || ryubing_cpu_vector::execute(op, &mut self.x, &mut self.vectors.v)
+            || ryubing_cpu_packed::execute(op, &mut self.vectors.v)
+        {
             self.pc = next;
             return Outcome::Continue;
         }
 
+        let mut condition = self.nzcv.bits();
+        if ryubing_cpu_float::execute(
+            op,
+            &mut self.x,
+            &mut self.vectors.v,
+            &mut condition,
+            self.fpcr,
+            &mut self.fpsr,
+        ) {
+            self.nzcv = Nzcv::from_bits(condition);
+            self.pc = next;
+            return Outcome::Continue;
+        }
         match self.transfer(memory, op) {
             Ok(true) => {
                 self.pc = next;

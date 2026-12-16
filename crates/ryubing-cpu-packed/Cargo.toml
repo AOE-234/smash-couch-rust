@@ -1,0 +1,7 @@
+[package]
+name = "ryubing-cpu-packed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ARM vector integer arithmetic and shifts."
