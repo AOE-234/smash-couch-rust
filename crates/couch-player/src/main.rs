@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod check;
 mod controls;
 mod launch;
 #[cfg(target_os = "macos")]
@@ -132,7 +133,11 @@ impl Player {
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let result = Launch::parse(&args).map_err(Into::into).and_then(mac::run);
+    let result = if args.as_slice() == [std::ffi::OsStr::new("--check-player")] {
+        check::run()
+    } else {
+        Launch::parse(&args).map_err(Into::into).and_then(mac::run)
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

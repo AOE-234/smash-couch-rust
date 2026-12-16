@@ -34,7 +34,7 @@ pub fn help(d: &Desktop, page: Page) {
         Page::Lobby | Page::Playing | Page::Connect(_) => return,
         Page::Home => (
             "About this preview",
-            "This is a new version of Smash Couch for Mac. It is still being built and has not been play-tested.\n\nYou can explore the controller screen without choosing any files. This version keeps its own settings separate from previous versions.\n\nKeep your original app if you want to play. Your old saves are left alone.",
+            "Try controllers shows the buttons you press. Check player runs a short, silent sample. Neither one needs game files.\n\nOptional setup remembers three files on this Mac so you can check what the player can read.\n\nKeep your original app if you want to play. Your old saves are left alone.",
         ),
     };
     d.message(title, body);
@@ -76,7 +76,11 @@ pub fn draw(d: &Desktop, m: &App) {
         v.label([39., 223., 785., 95.], label, 21., 0., MUTED);
         v.label(
             [39., 340., 764., 52.],
-            "Leave your drives connected until this step finishes.",
+            if m.page == Page::Home {
+                "The sample is silent. Your files stay where they are."
+            } else {
+                "Leave your drives connected until this step finishes."
+            },
             16.,
             0.,
             ACCENT,
@@ -159,18 +163,25 @@ fn home(v: &mut Form, m: &App) {
     } else if m.checking_setup() {
         "Checking your saved files… You can try controllers now."
     } else if m.can_setup() {
-        "Your old app, files and saves stay where they are."
+        "Try a short, silent sample to check the player. No game files needed."
     } else {
         m.profile_error
             .as_deref()
             .unwrap_or("File setup is unavailable. You can still try a controller.")
     };
     v.label(
-        [36., 482., 766., 68.],
+        [36., 482., 526., 75.],
         caption,
         15.,
         0.1,
         if m.can_setup() { MUTED } else { HINT },
+    );
+    v.button(
+        [595., 482., 210., 44.],
+        "Check player",
+        CHECK_PLAYER,
+        false,
+        true,
     );
 }
 

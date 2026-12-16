@@ -127,6 +127,7 @@ dependencies = [
  "ryubing-audio-mac",
  "ryubing-hid",
  "ryubing-horizon",
+ "ryubing-ipc",
  "ryubing-loader",
  "ryubing-metal",
 ]

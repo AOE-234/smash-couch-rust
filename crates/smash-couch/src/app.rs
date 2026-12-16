@@ -22,6 +22,7 @@ pub enum Page {
     Lobby,
     Playing,
 }
+pub const CHECK_PLAYER: isize = 18;
 pub const CLOSE_PLAYER: isize = 19;
 pub const HOME: isize = 1;
 pub const CONTROLLERS: isize = 2;
@@ -46,6 +47,7 @@ pub const IDENTIFY: isize = 61;
 
 type Work = Result<Completed, String>;
 enum Completed {
+    Sample,
     Imported(SetupStatus),
     CheckedGame(Option<ryubing_loader::Control>),
     Inspected(LaunchOptions),
@@ -315,6 +317,11 @@ impl App {
         match worker.join().unwrap_or_else(|_| {
             Err("The file check stopped early. Reopen the window and try again.".into())
         }) {
+            Ok(Completed::Sample) => {
+                if !self.closing {
+                    d.message("The sample passed","The player read eight pretend controllers, checked a short sound in memory and closed normally.\n\nThis check is silent. It doesn’t test your speakers, controllers, graphics or a full game. Choose Try controllers to check your own buttons.");
+                }
+            }
             Ok(Completed::Imported(status)) => {
                 self.saved = status;
                 self.selected = Selections::default();
@@ -470,6 +477,12 @@ impl App {
             tag
         };
         match tag {
+            CHECK_PLAYER if self.page == Page::Home => {
+                self.background(
+                    "Trying a built-in sample. You don’t need to connect anything.",
+                    || crate::sample::check().map(|_| Completed::Sample),
+                );
+            }
             HELP if self.page == Page::Lobby => self.goto(Page::Connect(Guide::FIRST)),
             HOME | ESCAPE => self.goto(Page::Home),
             RETURN => match self.page {
@@ -714,10 +727,7 @@ impl App {
 }
 
 fn inspect_player(profile: &Profile) -> Work {
-    let resources = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent()?.parent().map(|d| d.join("Resources")))
-        .ok_or_else(|| "Open Smash Couch from the app in Applications.".to_string())?;
+    let resources = crate::sample::resources()?;
     let gate = profile.launch_gate(&resources).map_err(|e| e.to_string())?;
     // Inspect the same read-only descriptor that the child inherits.
     let mut file = gate
