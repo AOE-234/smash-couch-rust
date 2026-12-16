@@ -2,7 +2,10 @@
 //! Keep its offscreen command queue separate from the window's presentation
 //! link. Only the checked Maxwell translator supplies shader text.
 use super::*;
-use ryubing_draw::render::{self, Backend, Pass};
+use ryubing_draw::render::{
+    self, Backend, Pass,
+    blend::{Equations, Factor, Op},
+};
 
 const MAX_PIPELINES: usize = 16;
 const VERTEX_STRIDE: usize = 32;
@@ -12,6 +15,7 @@ struct Cached {
     source: String,
     bgra: bool,
     mask: u8,
+    blend: Option<Equations>,
     pipeline: Pipeline,
 }
 
@@ -52,6 +56,35 @@ fn write_mask(value: u8) -> MTLColorWriteMask {
     }
     mask
 }
+fn operation(op: Op) -> MTLBlendOperation {
+    match op {
+        Op::Add => MTLBlendOperation::Add,
+        Op::Subtract => MTLBlendOperation::Subtract,
+        Op::ReverseSubtract => MTLBlendOperation::ReverseSubtract,
+        Op::Minimum => MTLBlendOperation::Min,
+        Op::Maximum => MTLBlendOperation::Max,
+    }
+}
+fn factor(value: Factor) -> MTLBlendFactor {
+    match value {
+        Factor::Zero => MTLBlendFactor::Zero,
+        Factor::One => MTLBlendFactor::One,
+        Factor::SrcColor => MTLBlendFactor::SourceColor,
+        Factor::OneMinusSrcColor => MTLBlendFactor::OneMinusSourceColor,
+        Factor::SrcAlpha => MTLBlendFactor::SourceAlpha,
+        Factor::OneMinusSrcAlpha => MTLBlendFactor::OneMinusSourceAlpha,
+        Factor::DstColor => MTLBlendFactor::DestinationColor,
+        Factor::OneMinusDstColor => MTLBlendFactor::OneMinusDestinationColor,
+        Factor::DstAlpha => MTLBlendFactor::DestinationAlpha,
+        Factor::OneMinusDstAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
+        Factor::SrcAlphaSaturated => MTLBlendFactor::SourceAlphaSaturated,
+        Factor::ConstantColor => MTLBlendFactor::BlendColor,
+        Factor::OneMinusConstantColor => MTLBlendFactor::OneMinusBlendColor,
+        Factor::ConstantAlpha => MTLBlendFactor::BlendAlpha,
+        Factor::OneMinusConstantAlpha => MTLBlendFactor::OneMinusBlendAlpha,
+    }
+}
+
 fn pipeline(device: &Device, pass: &Pass<'_>) -> Result<Pipeline> {
     let program = pass.program();
     let options = MTLCompileOptions::new();
@@ -79,6 +112,15 @@ fn pipeline(device: &Device, pass: &Pass<'_>) -> Result<Pipeline> {
     let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     color.setPixelFormat(format(pass));
     color.setWriteMask(write_mask(pass.mask()));
+    if let Some(eq) = pass.blend().equations {
+        color.setBlendingEnabled(true);
+        color.setRgbBlendOperation(operation(eq.rgb.op));
+        color.setSourceRGBBlendFactor(factor(eq.rgb.src));
+        color.setDestinationRGBBlendFactor(factor(eq.rgb.dst));
+        color.setAlphaBlendOperation(operation(eq.alpha.op));
+        color.setSourceAlphaBlendFactor(factor(eq.alpha.src));
+        color.setDestinationAlphaBlendFactor(factor(eq.alpha.dst));
+    }
     if program.needs_position() || program.needs_color() {
         let layout = MTLVertexDescriptor::new();
         // SAFETY: Attributes 0 and 1 are disjoint float4 values within each
@@ -130,7 +172,10 @@ fn vertex_bytes(pass: &Pass<'_>) -> Result<Vec<u8>> {
 impl Raster {
     fn prepared(&mut self, pass: &Pass<'_>) -> Result<Pipeline> {
         if let Some(i) = self.pipelines.iter().position(|p| {
-            p.bgra == pass.bgra() && p.mask == pass.mask() && p.source == pass.program().source()
+            p.bgra == pass.bgra()
+                && p.mask == pass.mask()
+                && p.blend == pass.blend().equations
+                && p.source == pass.program().source()
         }) {
             let entry = self.pipelines.remove(i).ok_or(Error::Shader)?;
             let pipeline = entry.pipeline.clone();
@@ -148,6 +193,7 @@ impl Raster {
             source: pass.program().source().into(),
             bgra: pass.bgra(),
             mask: pass.mask(),
+            blend: pass.blend().equations,
             pipeline: pipeline.clone(),
         });
         Ok(pipeline)
@@ -219,6 +265,10 @@ impl Raster {
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or(Error::Command)?;
         encoder.setRenderPipelineState(&state);
+        if job.blend().equations.is_some() {
+            let [r, g, b, a] = job.blend().constant();
+            encoder.setBlendColorRed_green_blue_alpha(r, g, b, a);
+        }
         encoder.setViewport(MTLViewport {
             originX: 0.,
             originY: 0.,

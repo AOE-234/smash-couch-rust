@@ -10,6 +10,7 @@
 //! The caller supplies stable mappings and coherency as in ryubing_dma.
 //! Access checks precede transfers. A late I/O failure can leave partial writes.
 
+pub mod blend;
 use std::ops::Range;
 
 use ryubing_dma::{Access, GuestMemory, InlineToMemory, swizzle_gob};
@@ -145,6 +146,7 @@ fn slot(offset: u32) -> Result<usize> {
     // Only explicitly supported state fields and commands are accessible.
     // Unknown methods, padding and unsupported callbacks fail closed.
     let known = match offset {
+        o if blend::handles(o) => true,
         NOP | RASTERIZE_ENABLE | MASK_SHARED | SCREEN_X | SCREEN_Y | CLEAR_FLAGS | RT_CONTROL
         | Y_CONTROL | MULTISAMPLE_ENABLE | MULTISAMPLE_CONTROL | RENDER_HIGH | RENDER_LOW
         | RENDER_CONDITION | RT_MSAA_MODE | CLEAR => true,
@@ -224,6 +226,7 @@ pub struct ColorTarget {
     pub bgra: bool,
     pub gob_y: Option<usize>,
     pub write_mask: u8,
+    pub blend: blend::Blend,
     /// Top-left origin followed by size, in guest pixels.
     pub scissor: [u32; 4],
 }
@@ -303,6 +306,7 @@ impl ThreeD {
             width: surface.width as u32,
             height: surface.height as u32,
             write_mask,
+            blend: s.blend()?,
             bgra,
             gob_y,
             scissor: [
