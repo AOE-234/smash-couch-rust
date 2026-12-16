@@ -1,0 +1,7 @@
+Smash Couch Rust Preview
+
+This early version cannot play a game yet. Keep the original Mac app for playing. The two versions use separate folders.
+
+You can choose Try controllers without picking any files. Connect a controller with a cable or in your Mac’s Bluetooth settings. Come back to the window and press A or another front button to join.
+
+This is a local development copy. It has not been notarized by Apple or tested for play. Keep your files private. Do not share games, keys, firmware or your personal setup folder.

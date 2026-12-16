@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>SmashCouch</string>
+    <key>CFBundleIdentifier</key><string>org.aoe234.smashcouch.rust.preview</string>
+    <key>CFBundleName</key><string>Smash Couch Rust Preview</string>
+    <key>CFBundleDisplayName</key><string>Smash Couch Rust Preview</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+    <key>GCSupportsControllerUserInteraction</key><true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Find your Joy-Con 2 controllers and show which buttons you press.</string>
+</dict>
+</plist>

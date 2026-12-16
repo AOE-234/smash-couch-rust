@@ -1,0 +1,13 @@
+[package]
+name = "couch-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Assemble a review copy of the Mac app with a pinned Rust player"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+rustix = { version="1.1", features=["fs"] }

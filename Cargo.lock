@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "couch-package"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "couch-player"
 version = "0.1.0"
 dependencies = [
