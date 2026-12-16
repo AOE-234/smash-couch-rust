@@ -695,6 +695,7 @@ dependencies = [
  "ryubing-cpu-convert",
  "ryubing-cpu-float",
  "ryubing-cpu-hash",
+ "ryubing-cpu-inverse",
  "ryubing-cpu-limits",
  "ryubing-cpu-packed",
  "ryubing-cpu-saturate",
@@ -712,6 +713,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ryubing-cpu-hash"
+version = "0.1.0"
+
+[[package]]
+name = "ryubing-cpu-inverse"
 version = "0.1.0"
 
 [[package]]

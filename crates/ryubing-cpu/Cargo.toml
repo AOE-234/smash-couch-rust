@@ -20,3 +20,4 @@ ryubing-cpu-convert = {path="../ryubing-cpu-convert"}
 ryubing-cpu-saturate = {path="../ryubing-cpu-saturate"}
 ryubing-cpu-hash = { path = "../ryubing-cpu-hash" }
 ryubing-cpu-limits = { path = "../ryubing-cpu-limits" }
+ryubing-cpu-inverse = { path = "../ryubing-cpu-inverse" }

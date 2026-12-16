@@ -285,6 +285,7 @@ impl Cpu {
             || ryubing_cpu_packed::execute(op, &mut self.vectors.v)
             || ryubing_cpu_saturate::execute(op, &mut self.vectors.v, &mut self.fpsr)
             || ryubing_cpu_limits::execute(op, &mut self.vectors.v, &mut self.fpsr)
+            || ryubing_cpu_inverse::execute(op, &mut self.vectors.v, self.fpcr, &mut self.fpsr)
             || ryubing_cpu_convert::execute(
                 op,
                 &mut self.x,

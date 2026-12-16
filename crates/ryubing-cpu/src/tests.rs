@@ -868,3 +868,36 @@ fn arithmetic_limits_and_upper_narrowing_survive_full_dispatch() {
     assert_eq!(v[17], 255);
     assert_eq!(v[19], 0);
 }
+
+#[test]
+fn reciprocal_estimates_and_steps_take_the_correct_scalar_and_vector_paths() {
+    let mut ram = Ram::new();
+    let mut cpu = Cpu::new();
+    cpu.fpsr = 0x10;
+    let ops = [
+        0x4ea1_d841, // frecpe v1.4s, v2.4s
+        0x5e25_fc83, // frecps s3, s4, s5
+        0x7ee1_d8e6, // frsqrte d6, d7
+        0x4eea_fd28, // frsqrts v8.2d, v9.2d, v10.2d
+        0x5ee1_f98b, // frecpx d11, d12
+    ];
+    let v = &mut cpu.vectors.v;
+    v[2] = 0x8000_0000_0000_0000_bf80_0000_3f80_0000;
+    v[4] = 0.25f32.to_bits() as u128;
+    v[5] = 6f32.to_bits() as u128;
+    v[7] = 1f64.to_bits() as u128;
+    v[9] = 0x4000_0000_0000_0000_3ff0_0000_0000_0000;
+    v[10] = 0x4000_0000_0000_0000_3ff0_0000_0000_0000;
+    v[12] = (-1f64).to_bits() as u128;
+    for (i, op) in ops.into_iter().enumerate() {
+        ram.instruction(i * 4, op);
+        assert!(matches!(cpu.step(&mut ram), Outcome::Continue), "{op:08x}");
+    }
+    let v = &cpu.vectors.v;
+    assert_eq!(v[1], 0xff80_0000_7f80_0000_bf7f_8000_3f7f_8000);
+    assert_eq!(v[3], 0.5f32.to_bits() as u128);
+    assert_eq!(v[6], 0x3fef_f000_0000_0000);
+    assert_eq!(v[8], 0xbfe0_0000_0000_0000_3ff0_0000_0000_0000);
+    assert_eq!(v[11], (-2f64).to_bits() as u128);
+    assert_eq!(cpu.fpsr, 0x12);
+}
