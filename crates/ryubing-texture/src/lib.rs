@@ -188,7 +188,7 @@ impl Texture {
             let padded = mul(d.div_ceil(gz), group)?;
             let mut size = padded;
 
-            if i + 1 == self.levels && d % gz != 0 {
+            if i + 1 == self.levels && !d.is_multiple_of(gz) {
                 size -= (gz - d % gz) * gy * 512;
             }
 

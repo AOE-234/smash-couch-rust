@@ -11,7 +11,7 @@ fn convert(src: &[u8], width: usize, bytes: usize, expand: impl Fn(u32) -> u32) 
     let pitch = align(row, 4)?;
     let out_pitch = align(mul(row, 2)?, 4)?;
 
-    if src.len() % pitch != 0 {
+    if !src.len().is_multiple_of(pitch) {
         return Err(Error::Invalid);
     }
 

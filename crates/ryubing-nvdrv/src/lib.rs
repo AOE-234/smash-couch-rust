@@ -378,7 +378,7 @@ impl NvDrv {
                     bound,
                     flags,
                     || {
-                        extra.chunks_exact(8).map(|bytes| {
+                        extra.as_chunks::<8>().0.iter().map(|bytes| {
                             let mut le = [0; 8];
                             le.copy_from_slice(bytes);
                             GpfifoEntry::from_le_bytes(le)
@@ -505,7 +505,7 @@ const CHARACTERISTICS: [u32; 40] = [
 ];
 
 fn words(out: &mut [u8], values: &[u32]) {
-    for (slot, value) in out.chunks_exact_mut(4).zip(values) {
+    for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
 }

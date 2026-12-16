@@ -26,7 +26,7 @@ impl Store for PrivateSaves {
         let Some(dir) = optional(self.folder(false))? else {
             return Ok(None);
         };
-        optional(dir.read(&key.name(), MAX_BYTES))
+        optional(dir.read(key.name(), MAX_BYTES))
     }
     fn replace(
         &mut self,

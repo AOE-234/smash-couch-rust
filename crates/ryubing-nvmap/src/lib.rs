@@ -940,14 +940,14 @@ impl Driver {
                 if direction(raw) != direction(REMAP_ONE) {
                     return Err(InvalidInput);
                 }
-                if size(raw) != args.len() || args.is_empty() || args.len() % 20 != 0 {
+                if size(raw) != args.len() || args.is_empty() || !args.len().is_multiple_of(20) {
                     return Err(InvalidSize);
                 }
                 let mut entries = Vec::new();
                 entries
                     .try_reserve_exact(args.len() / 20)
                     .map_err(|_| OutOfMemory)?;
-                for data in args.chunks_exact(20) {
+                for data in args.as_chunks::<20>().0 {
                     entries.push(Remap {
                         flags: read16(data, 0)?,
                         kind: read16(data, 2)?,
@@ -1187,7 +1187,7 @@ impl<'a> Submission<'a> {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = GpfifoEntry> + '_ {
-        self.entries.chunks_exact(8).map(|chunk| {
+        self.entries.as_chunks::<8>().0.iter().map(|chunk| {
             let mut word = [0; 8];
             word.copy_from_slice(chunk);
             GpfifoEntry::from_le_bytes(word)

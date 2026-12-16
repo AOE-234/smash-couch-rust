@@ -193,10 +193,10 @@ impl Stream {
                 range = w.repeat_range();
                 context = w.loop_context.or(context);
             }
-            if s.offset == 0 {
-                if let Some(c) = context {
-                    s.context = c;
-                }
+            if s.offset == 0
+                && let Some(c) = context
+            {
+                s.context = c;
             }
             let pos = range.start.checked_add(s.offset).ok_or(Error::Overflow)?;
             if pos >= range.end {

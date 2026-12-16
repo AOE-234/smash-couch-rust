@@ -19,7 +19,7 @@ fn fixed<const N: usize>(value: &str) -> Result<Zeroizing<[u8; N]>> {
         return Err(Error::KeyFile);
     }
     let mut key = Zeroizing::new([0u8; N]);
-    for (b, pair) in key.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (b, pair) in key.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         let nibble = |n: u8| {
             (n as char)
                 .to_digit(16)
@@ -129,7 +129,7 @@ impl Keys {
             return Err(Error::UnsupportedArchive);
         }
         let (data, tweak) = self.headers.as_ref().ok_or(Error::KeyFile)?;
-        for (i, chunk) in bytes.chunks_exact_mut(512).enumerate() {
+        for (i, chunk) in bytes.as_chunks_mut::<512>().0.iter_mut().enumerate() {
             xts_sector(chunk, i as u64, data, tweak);
         }
         match &bytes[0x200..0x204] {
@@ -179,7 +179,7 @@ fn xts_sector(chunk: &mut [u8], index: u64, data: &Aes128, tweak: &Aes128) {
     let mut block = Array::from(u128::from(index).to_be_bytes());
     tweak.encrypt_block(&mut block);
     let mut mask = u128::from_le_bytes(block.into());
-    for slice in chunk.chunks_exact_mut(16) {
+    for slice in chunk.as_chunks_mut::<16>().0 {
         let x = mask.to_le_bytes();
         for (byte, (&a, b)) in block.iter_mut().zip(slice.iter().zip(x)) {
             *byte = a ^ b;
@@ -206,7 +206,7 @@ impl Transform {
                 if !relative.is_multiple_of(512) || !data.len().is_multiple_of(512) {
                     return Err(Error::UnsupportedArchive);
                 }
-                for (i, sector) in data.chunks_exact_mut(512).enumerate() {
+                for (i, sector) in data.as_chunks_mut::<512>().0.iter_mut().enumerate() {
                     xts_sector(sector, relative / 512 + i as u64, &pair.0, &pair.1);
                 }
             }

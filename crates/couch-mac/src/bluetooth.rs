@@ -407,13 +407,12 @@ impl Wireless {
                     }
                 }
                 Event::Report(p, bytes, at) => {
-                    if let Some(d) = self.devices.get_mut(&key(&p)).filter(|d| !d.closing) {
-                        if at.elapsed() < std::time::Duration::from_millis(150)
-                            && lobby.switch2_report(d.id, d.kind, &bytes)
-                        {
-                            d.received = true;
-                            d.last_report = Some(at);
-                        }
+                    if let Some(d) = self.devices.get_mut(&key(&p)).filter(|d| !d.closing)
+                        && at.elapsed() < std::time::Duration::from_millis(150)
+                        && lobby.switch2_report(d.id, d.kind, &bytes)
+                    {
+                        d.received = true;
+                        d.last_report = Some(at);
                     }
                 }
                 Event::Failed(p) => self.cancel(key(&p), lobby),

@@ -201,10 +201,7 @@ impl PlayerBridge {
                             io::ErrorKind::TimedOut
                                 | io::ErrorKind::WouldBlock
                                 | io::ErrorKind::Interrupted
-                        ) || e.raw_os_error() == Some(libc::EMSGSIZE) =>
-                    {
-                        ()
-                    }
+                        ) || e.raw_os_error() == Some(libc::EMSGSIZE) => {}
                     Err(_) => break,
                 }
             }

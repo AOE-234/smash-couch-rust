@@ -180,7 +180,7 @@ impl Dir {
                 FileType::from_raw_mode(stat.st_mode),
                 Id {
                     device: stat.st_dev as u64,
-                    inode: stat.st_ino as u64,
+                    inode: stat.st_ino,
                 },
             ))),
             Err(Errno::NOENT) => Ok(None),

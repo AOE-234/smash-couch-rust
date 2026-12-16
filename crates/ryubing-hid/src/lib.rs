@@ -379,7 +379,7 @@ const _: () = {
 
     // Other initialized HID rings, using the packed payloads.
     assert!(size_of::<RingLifo<[u8; 0x20]>>() == 0x2c8);
-    assert!(0x2c8 <= 0x400);
+    assert!(size_of::<RingLifo<[u8; 0x20]>>() <= 0x400);
     assert!(0x400 + size_of::<RingLifo<[u8; 0x290]>>() <= 0x3400);
     assert!(0x3400 + size_of::<RingLifo<[u8; 0x28]>>() <= 0x3800);
     assert!(0x3800 + size_of::<RingLifo<[u8; 0x30]>>() <= NPAD_OFFSET);
@@ -762,7 +762,7 @@ impl Hid {
             bytes[base + 8..base + 16].copy_from_slice(&(RING_CAPACITY as u64).to_le_bytes());
         }
 
-        for slot in bytes[NPAD_OFFSET..NPAD_END].chunks_exact_mut(NPAD_SIZE) {
+        for slot in bytes[NPAD_OFFSET..NPAD_END].as_chunks_mut::<NPAD_SIZE>().0 {
             slot[..INTERNAL_SIZE].copy_from_slice(&RESET_NPAD);
         }
 
@@ -914,7 +914,7 @@ impl Hid {
 
         let region = window(&mut self.bytes, NPAD_OFFSET, NPAD_COUNT * NPAD_SIZE)?;
 
-        for (slot, pad) in region.chunks_exact_mut(NPAD_SIZE).zip(slots) {
+        for (slot, pad) in region.as_chunks_mut::<NPAD_SIZE>().0.iter_mut().zip(slots) {
             update_slot(slot, pad, self.docked)?;
         }
 

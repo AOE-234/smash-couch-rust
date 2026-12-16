@@ -542,10 +542,10 @@ fn decode_structure(op: u32) -> Option<Structure> {
 
     let element = 1usize << scale;
 
-    if let Layout::Lane(index) = layout {
-        if index >= 16 / element {
-            return None;
-        }
+    if let Layout::Lane(index) = layout
+        && index >= 16 / element
+    {
+        return None;
     }
 
     Some(Structure {
@@ -1007,8 +1007,8 @@ mod tests {
     #[test]
     fn interleaved_structure_wrap_and_register_writeback() {
         let mut c = Cpu::new();
-        for i in 0..16 {
-            c.ram.bytes[i] = i as u8;
+        for (i, byte) in c.ram.bytes[..16].iter_mut().enumerate() {
+            *byte = i as u8;
         }
 
         c.state.v[31] = u128::MAX;

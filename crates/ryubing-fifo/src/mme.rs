@@ -439,7 +439,7 @@ impl Interpreter {
         match self.opcode & 7 {
             0 => self.register_alu(a, b),
             1 => Ok(a.wrapping_add(self.immediate() as u32)),
-            operation @ (2 | 3 | 4) => {
+            operation @ (2..=4) => {
                 let source_bit = (self.opcode >> 17) & 31;
                 let size = (self.opcode >> 22) & 31;
                 let destination_bit = (self.opcode >> 27) & 31;

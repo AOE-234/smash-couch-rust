@@ -254,13 +254,9 @@ fn valid_component(name: &str) -> bool {
         return false;
     }
     let bytes = stem.as_bytes();
-    if bytes.len() == 4
+    !(bytes.len() == 4
         && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
-    {
-        return false;
-    }
-    true
+        && matches!(bytes[3], b'1'..=b'9'))
 }
 
 /// Validate without normalization, component collapse or host interpretation.

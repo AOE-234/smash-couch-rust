@@ -222,10 +222,12 @@ impl Fence {
         exact(data, FENCE_SIZE)?;
         let n = word(data, 0)?;
         check(n <= 4)?;
-        let mut f = Self::default();
-        f.count = n as u8;
-        for i in 0..n as usize {
-            f.points[i] = SyncPoint {
+        let mut f = Self {
+            count: n as u8,
+            ..Self::default()
+        };
+        for (i, point) in f.points[..n as usize].iter_mut().enumerate() {
+            *point = SyncPoint {
                 id: word(data, 4 + 8 * i)?,
                 value: word(data, 8 + 8 * i)?,
             };

@@ -316,8 +316,10 @@ impl Process {
             return Err(Fault::Range.into());
         }
         for (index, (fresh, old)) in bytes
-            .chunks_exact(PAGE as usize)
-            .zip(self.services.hid.chunks_exact_mut(PAGE as usize))
+            .as_chunks::<{ PAGE as usize }>()
+            .0
+            .iter()
+            .zip(self.services.hid.as_chunks_mut::<{ PAGE as usize }>().0)
             .enumerate()
         {
             if fresh == old {

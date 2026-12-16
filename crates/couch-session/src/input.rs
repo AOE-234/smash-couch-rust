@@ -265,15 +265,15 @@ impl Packet {
             return None;
         }
         let mut slots = [PlayerInput::default(); 8];
-        for (slot, raw) in slots.iter_mut().zip(bytes[40..].chunks_exact(32)) {
+        for (slot, raw) in slots.iter_mut().zip(bytes[40..].as_chunks::<32>().0) {
             let live = u32::from_le_bytes(raw[..4].try_into().ok()?);
             let buttons = u32::from_le_bytes(raw[4..8].try_into().ok()?);
             if live > 1 || buttons & !0x1fffe != 0 {
                 return None;
             }
             let mut axes = [0.0; 6];
-            for (i, raw) in raw[8..].chunks_exact(4).enumerate() {
-                let value = f32::from_le_bytes(raw.try_into().ok()?);
+            for (i, raw) in raw[8..].as_chunks::<4>().0.iter().enumerate() {
+                let value = f32::from_le_bytes(*raw);
                 if !value.is_finite() || value.abs() > 1.0 || (i >= 4 && value < 0.0) {
                     return None;
                 }

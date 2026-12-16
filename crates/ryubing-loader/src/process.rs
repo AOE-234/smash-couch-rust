@@ -69,7 +69,9 @@ impl ProcessMetadata {
             pos += n;
         }
         let capabilities = kernel
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| u32le(b, 0))
             .collect::<Result<_>>()?;
         let stack_size = u32le(file, 0x1c)?;

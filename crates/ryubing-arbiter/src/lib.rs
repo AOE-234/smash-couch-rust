@@ -513,12 +513,11 @@ impl Arbiter {
 
         let mut expired = Vec::new();
         for (slot, thread) in self.threads.iter().enumerate() {
-            if let Some(wait) = thread.wait {
-                if let Timeout::At(deadline) = wait.timeout() {
-                    if deadline <= now {
-                        expired.push((deadline, slot));
-                    }
-                }
+            if let Some(wait) = thread.wait
+                && let Timeout::At(deadline) = wait.timeout()
+                && deadline <= now
+            {
+                expired.push((deadline, slot));
             }
         }
 

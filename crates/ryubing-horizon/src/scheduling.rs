@@ -12,7 +12,7 @@ pub(crate) fn load(words: &[u32]) -> Process {
     ] {
         image[i..i + 4].copy_from_slice(&n.to_le_bytes());
     }
-    for (slot, word) in image[0x100..].chunks_exact_mut(4).zip(words) {
+    for (slot, word) in image[0x100..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
     Process::load(ProcessImage::standalone(&image).unwrap()).unwrap()

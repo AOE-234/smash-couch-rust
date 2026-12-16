@@ -619,7 +619,7 @@ impl Message {
     }
 
     fn validate_words(&self) -> Result<()> {
-        if self.raw_words.len() % 4 != 0 || self.raw_words.len() / 4 > MAX_RAW_WORDS {
+        if !self.raw_words.len().is_multiple_of(4) || self.raw_words.len() / 4 > MAX_RAW_WORDS {
             return Err(Error::InvalidSize);
         }
         Ok(())
@@ -858,10 +858,10 @@ impl Request {
                 match operation {
                     1 => {
                         let data_size = size.checked_sub(16).ok_or(Error::InvalidDomain)?;
-                        if let Some(expected) = exact_size {
-                            if expected != data_size {
-                                return Err(Error::InvalidSize);
-                            }
+                        if let Some(expected) = exact_size
+                            && expected != data_size
+                        {
+                            return Err(Error::InvalidSize);
                         }
                         exact_size = Some(data_size);
                         domain_payload_size = Some(size);

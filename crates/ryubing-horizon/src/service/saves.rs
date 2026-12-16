@@ -319,7 +319,7 @@ impl Services {
                     Err(e) => return Ok(answer(Err(e))),
                 };
                 let mut data = vec![0; entries.len() * ENTRY];
-                for (entry, row) in entries.iter().zip(data.chunks_exact_mut(ENTRY)) {
+                for (entry, row) in entries.iter().zip(data.as_chunks_mut::<ENTRY>().0) {
                     row[..entry.name.len()].copy_from_slice(entry.name.as_bytes());
                     row[0x301] = u8::from(entry.is_directory);
                     row[0x304] = u8::from(!entry.is_directory);

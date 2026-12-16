@@ -181,7 +181,7 @@ impl Topology {
         }
 
         let output = match self {
-            Self::Triangles if count % 3 != 0 => return Err(invalid),
+            Self::Triangles if !count.is_multiple_of(3) => return Err(invalid),
             Self::Triangles => count,
             Self::Strip | Self::Fan => (count - 2).checked_mul(3).ok_or(Error::Overflow)?,
         };
@@ -580,8 +580,8 @@ impl Stream {
         }
 
         let mut result = DEFAULT_ATTRIBUTE;
-        for (component, chunk) in result.iter_mut().zip(data.chunks_exact(4)) {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (component, chunk) in result.iter_mut().zip(data.as_chunks::<4>().0) {
+            let value = f32::from_le_bytes(*chunk);
             if !value.is_finite() {
                 return Err(Error::NonFinite {
                     attribute: self.attribute,
@@ -877,7 +877,7 @@ mod tests {
             .read_vertices(true, true, |address, data| {
                 assert_eq!((address, data.len()), expected[calls]);
                 calls += 1;
-                for (i, bytes) in data.chunks_exact_mut(4).enumerate() {
+                for (i, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let value = (10 * calls + i) as f32;
                     bytes.copy_from_slice(&value.to_le_bytes());
                 }
@@ -934,7 +934,7 @@ mod tests {
         let vertices = draw
             .read_vertices(false, true, |address, data| {
                 let value = ((address - 0x3000) / 12) as f32;
-                for bytes in data.chunks_exact_mut(4) {
+                for bytes in data.as_chunks_mut::<4>().0 {
                     bytes.copy_from_slice(&value.to_le_bytes());
                 }
                 true

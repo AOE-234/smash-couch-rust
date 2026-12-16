@@ -582,8 +582,8 @@ mod tests {
         assert_eq!((result, fpsr), (0x01ff, 0));
 
         // URSHR V0.8B, V1.8B, #8
-        let (result, fpsr) = run(0x2f08_2420, u128::MAX, 0xff80_7f, 0, 0);
-        assert_eq!((result, fpsr), (0x0101_00, 0));
+        let (result, fpsr) = run(0x2f08_2420, u128::MAX, 0x00ff_807f, 0, 0);
+        assert_eq!((result, fpsr), (0x0001_0100, 0));
 
         // URSRA V0.8B, V1.8B, #8
         let (result, fpsr) = run(0x2f08_3420, 0x12ff, 0x8080, 0, 0);

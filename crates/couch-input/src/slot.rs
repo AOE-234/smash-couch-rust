@@ -69,7 +69,9 @@ impl Lobby {
 
         let payload = &mut packet[PACKET_HEADER_BYTES..];
         for (out, slot) in payload
-            .chunks_exact_mut(SLOT_BYTES)
+            .as_chunks_mut::<SLOT_BYTES>()
+            .0
+            .iter_mut()
             .zip(&self.slots[..self.capacity])
         {
             if slot.connection.is_none() || !slot.ready {
@@ -77,7 +79,12 @@ impl Lobby {
             }
             out[..4].copy_from_slice(&1u32.to_le_bytes());
             out[4..8].copy_from_slice(&slot.sample.buttons.to_le_bytes());
-            for (bytes, axis) in out[8..].chunks_exact_mut(4).zip(slot.sample.axes) {
+            for (bytes, axis) in out[8..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(slot.sample.axes)
+            {
                 bytes.copy_from_slice(&axis.to_le_bytes());
             }
         }

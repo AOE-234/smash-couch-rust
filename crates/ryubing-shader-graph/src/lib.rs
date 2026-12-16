@@ -216,10 +216,8 @@ impl Header {
         })?;
 
         let mut words = [0_u32; 20];
-        for (word, chunk) in words.iter_mut().zip(header.chunks_exact(4)) {
-            let mut data = [0_u8; 4];
-            data.copy_from_slice(chunk);
-            *word = u32::from_le_bytes(data);
+        for (word, chunk) in words.iter_mut().zip(header.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
 
         let w0 = words[0];
@@ -1340,13 +1338,14 @@ fn propagate_merges(blocks: &mut [Block], budget: &mut Budget) -> Result<(), Err
 
     // Refuse an unresolved pop instead of reporting an incomplete graph.
     for block in blocks {
-        if let Some(op) = block.last_op() {
-            if pop_kind(op.name).is_some() && block.sync_targets.is_empty() {
-                return Err(Error::UnresolvedPop {
-                    address: op.address,
-                    name: op.name,
-                });
-            }
+        if let Some(op) = block.last_op()
+            && pop_kind(op.name).is_some()
+            && block.sync_targets.is_empty()
+        {
+            return Err(Error::UnresolvedPop {
+                address: op.address,
+                name: op.name,
+            });
         }
     }
 

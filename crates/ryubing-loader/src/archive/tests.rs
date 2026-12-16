@@ -272,7 +272,7 @@ fn synthetic_key_area_and_matching_common_ticket_both_unlock_verified_sections()
         b[info + 4] = 3;
         put64(&mut b, info + 0x140, 0x123457);
         refresh_header(&mut b, i);
-        for (nth, chunk) in b[base..end].chunks_exact_mut(16).enumerate() {
+        for (nth, chunk) in b[base..end].as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let mut key_stream = [0; 16];
             key_stream[..8].copy_from_slice(&0x123457u64.to_be_bytes());
             key_stream[8..].copy_from_slice(&((base / 16 + nth) as u64).to_be_bytes());
