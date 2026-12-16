@@ -804,6 +804,7 @@ dependencies = [
  "ryubing-sync",
  "ryubing-texture",
  "ryubing-twod",
+ "sha2",
  "thiserror",
 ]
 
