@@ -315,3 +315,127 @@ fn synthetic_key_area_and_matching_common_ticket_both_unlock_verified_sections()
         b"Read this"
     );
 }
+
+// Synthetic file built independently with LibHac 0.19.0's RomFsBuilder.
+// Reconstruct its layout here to avoid shipping binary test fixtures.
+pub(super) fn control_store() -> Vec<u8> {
+    let mut b = vec![0; 16_988];
+    for (i, v) in [80, 16_896, 12, 16_908, 24, 16_932, 12, 16_944, 44, 512]
+        .into_iter()
+        .enumerate()
+    {
+        put64(&mut b, 8 * i, v);
+    }
+    b[512..527].copy_from_slice(b"Starling garden");
+    b[512 + 0x3060..512 + 0x3065].copy_from_slice(b"1.4.2");
+    b[512 + 0x3026] = 1;
+    put32(&mut b, 512 + 0x302c, 3);
+    put64(&mut b, 512 + 0x3038, ID);
+    let nil = u32::MAX;
+    for (i, v) in [
+        0, nil, nil, 0, nil, nil, 0, nil, 0, nil, nil, 0, 0, nil, 0, 0, 0x4000, 0, nil, 12,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put32(&mut b, 16_896 + 4 * i, v);
+    }
+    b[16_976..].copy_from_slice(b"control.nacp");
+    b
+}
+
+fn control_archive(id: u64) -> Vec<u8> {
+    let data = control_store();
+    let size = 0xc00 + 0x1000 + data.len().next_multiple_of(4096);
+    let mut b = vec![0; size];
+    b[0x200..0x204].copy_from_slice(b"NCA3");
+    b[0x205] = 2;
+    put64(&mut b, 0x208, size as u64);
+    put64(&mut b, 0x210, id);
+    put32(&mut b, 0x240, 6);
+    put32(&mut b, 0x244, (size / 512) as u32);
+    b[0x402..0x405].copy_from_slice(&[0, 3, 1]);
+    b[0x408..0x40c].copy_from_slice(b"IVFC");
+    put32(&mut b, 0x40c, 0x20000);
+    put32(&mut b, 0x410, 32);
+    put32(&mut b, 0x414, 3);
+    put64(&mut b, 0x420, (data.len().div_ceil(4096) * 32) as u64);
+    put32(&mut b, 0x428, 12);
+    put64(&mut b, 0x430, 4096);
+    put64(&mut b, 0x438, data.len() as u64);
+    put32(&mut b, 0x440, 12);
+    b[0x1c00..0x1c00 + data.len()].copy_from_slice(&data);
+    for i in 0..data.len().div_ceil(4096) {
+        let at = 0x1c00 + i * 4096;
+        let digest = hash(&b[at..at + 4096]);
+        b[0xc00 + 32 * i..0xc20 + 32 * i].copy_from_slice(&digest);
+    }
+    let root = hash(&b[0xc00..0x1c00]);
+    b[0x4c8..0x4e8].copy_from_slice(&root);
+    refresh_header(&mut b, 0);
+    b
+}
+
+#[test]
+fn read_only_check_and_process_loading_use_the_same_verified_control_file() {
+    let program = sample();
+    let control = control_archive(ID);
+    let other = control_archive(ID + 0x1000);
+    let input = pfs(&[
+        ("first.nca", &other),
+        ("second.nca", &control),
+        ("last.nca", &program),
+    ]);
+    let mut file = Cursor::new(input);
+    let dir = Partition::open(&mut file).unwrap();
+    let details = ArchiveSet::open(&mut file, &dir, &[])
+        .unwrap()
+        .inspect_game(&mut file)
+        .unwrap();
+    let info = details.control.unwrap();
+    assert_eq!(info.english_title.as_deref(), Some("Starling garden"));
+    assert_eq!(info.version_text(), Some("1.4.2"));
+    assert!(info.switch_locked);
+    assert_eq!(info.supported_languages, 3);
+    assert_eq!(info.program_id, details.program.title_id);
+    let image = ProcessImage::game(file, &[]).unwrap();
+    assert_eq!(image.assets.control.as_ref(), Some(&info));
+    let mut data = image.assets.romfs.unwrap();
+    assert_eq!(data.read_at(510, 9).unwrap(), b"Read this");
+}
+
+#[test]
+fn unrelated_and_conflicting_game_titles_never_replace_the_base_identity() {
+    let program = sample();
+    let control = control_archive(ID);
+    let other = control_archive(ID + 0x1000);
+    let mut file = Cursor::new(pfs(&[("game.nca", &program), ("wrong.nca", &other)]));
+    let dir = Partition::open(&mut file).unwrap();
+    let details = ArchiveSet::open(&mut file, &dir, &[])
+        .unwrap()
+        .inspect_game(&mut file)
+        .unwrap();
+    assert!(details.control.is_none());
+    let mut file = Cursor::new(pfs(&[
+        ("a.nca", &control),
+        ("b.nca", &control),
+        ("c.nca", &program),
+    ]));
+    let dir = Partition::open(&mut file).unwrap();
+    assert!(matches!(
+        ArchiveSet::open(&mut file, &dir, &[]),
+        Err(Error::GameArchives)
+    ));
+}
+#[test]
+fn an_altered_title_block_cannot_supply_ui_text() {
+    let mut control = control_archive(ID);
+    control[0x1e01] ^= 1;
+    let mut file = Cursor::new(pfs(&[("a.nca", &control), ("b.nca", &sample())]));
+    let dir = Partition::open(&mut file).unwrap();
+    let set = ArchiveSet::open(&mut file, &dir, &[]).unwrap();
+    assert!(matches!(
+        set.inspect_game(&mut file),
+        Err(Error::Integrity("game data block"))
+    ));
+}

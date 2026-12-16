@@ -41,7 +41,7 @@ pub const FIND: isize = 40;
 type Work = Result<Completed, String>;
 enum Completed {
     Imported(SetupStatus),
-    CheckedGame,
+    CheckedGame(Option<ryubing_loader::Control>),
     Inspected(LaunchOptions),
     Started(Session),
 }
@@ -294,10 +294,17 @@ impl App {
                 self.goto(Page::Lobby);
                 self.tell("Setup saved on this Mac. The Rust player is still in development.");
             }
-            Ok(Completed::CheckedGame) => {
+            Ok(Completed::CheckedGame(control)) => {
                 if !self.closing {
-                    d.message("Your game file opened",
-                        "Smash Couch could read the game’s startup information. This preview can’t play the full game yet. You can try the controllers here. Your files and saves haven’t changed.");
+                    let title = control.as_ref().and_then(|c| c.english_title.as_deref());
+                    let version = control.as_ref().and_then(|c| c.version_text());
+                    let heading = title.map_or_else(
+                        || "Your game file opened".to_owned(),
+                        |name| format!("Found {name}"),
+                    );
+                    let version =
+                        version.map_or_else(String::new, |v| format!("Game version {v}\n\n"));
+                    d.message(&heading,&format!("{version}Smash Couch could read the startup files. This Rust preview can’t play the full game yet.\n\nYou can try your controllers here. Your game and saves haven’t changed."));
                 }
             }
             Ok(Completed::Inspected(options)) => {
@@ -617,9 +624,10 @@ fn inspect_player(profile: &Profile) -> Work {
     if partition.has_archives() {
         // Check only startup data. Do not open a game session, prepare save
         // backups or run commercial code until the rest of the player is ready.
-        profile
+        let details = profile
             .with_game_keys(|keys| {
-                ryubing_loader::ArchiveSet::open(&mut file, &partition, keys)?.inspect(&mut file)
+                ryubing_loader::ArchiveSet::open(&mut file, &partition, keys)?
+                    .inspect_game(&mut file)
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| {
@@ -628,7 +636,7 @@ fn inspect_player(profile: &Profile) -> Work {
                     e
                 )
             })?;
-        return Ok(Completed::CheckedGame);
+        return Ok(Completed::CheckedGame(details.control));
     }
     if partition.get("main.npdm").is_none() || partition.get("main").is_none() {
         return Err(

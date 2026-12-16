@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek};
 use zeroize::Zeroizing;
 
+mod control;
 mod crypto;
 mod integrity;
 use integrity::{INVALID, Section};
@@ -75,8 +76,16 @@ impl Archive {
 pub struct ArchiveSet {
     code: Section,
     data: Option<Section>,
+    control: Option<Section>,
     program_id: u64,
 }
+/// Read-only results from checking the startup files and matching game details.
+#[derive(Debug)]
+pub struct GameInfo {
+    pub program: crate::ProcessMetadata,
+    pub control: Option<crate::Control>,
+}
+
 impl ArchiveSet {
     pub fn open(
         stream: &mut (impl Read + Seek),
@@ -114,8 +123,13 @@ impl ArchiveSet {
             }
         }
         let mut program = None;
+        let mut controls = Vec::new();
         for file in archives {
             let info = Archive::parse(stream, file, &keys)?;
+            if info.header[0x205] == 2 {
+                controls.push((u64le(&info.header[..], 0x210)?, info));
+                continue;
+            }
             if info.header[0x205] != 0 {
                 continue;
             }
@@ -133,16 +147,33 @@ impl ArchiveSet {
             program = Some(Self {
                 code,
                 data,
+                control: None,
                 program_id,
             });
         }
-        program.ok_or(Error::GameArchives)
+        let mut program = program.ok_or(Error::GameArchives)?;
+        // Match by title ID. Filesystem order and archive filenames do not
+        // establish which application's settings are safe to display.
+        for (id, info) in controls {
+            if id != program.program_id {
+                continue;
+            }
+            if program.control.is_some() {
+                return Err(Error::GameArchives);
+            }
+            program.control = Some(Section::parse(&info, 0, &keys, false)?);
+        }
+        Ok(program)
     }
 
     /// Verify the program directory and initial process settings without
     /// reading the full game, installing firmware, or starting a session.
     pub fn inspect(self, stream: &mut (impl Read + Seek)) -> Result<crate::ProcessMetadata> {
-        let mut code = self.code.bind(stream);
+        Ok(self.inspect_game(stream)?.program)
+    }
+
+    pub fn inspect_game(self, stream: &mut (impl Read + Seek)) -> Result<GameInfo> {
+        let mut code = self.code.bind(&mut *stream);
         let dir = Partition::open(&mut code)?;
         if dir.get("main").is_none() {
             return Err(Error::Invalid("main program"));
@@ -157,12 +188,22 @@ impl ArchiveSet {
         if !meta.is_64_bit() {
             return Err(Error::Unsupported);
         }
-        Ok(meta)
+        let control = self
+            .control
+            .map(|section| control::open(section, stream))
+            .transpose()?;
+        Ok(GameInfo {
+            program: meta,
+            control,
+        })
     }
     pub fn load(self, mut stream: impl Read + Seek + Send + 'static) -> Result<ProcessImage> {
         let mut image = ProcessImage::package(&mut self.code.bind(&mut stream))?;
         if image.metadata.as_ref().map(|m| m.title_id) != Some(self.program_id) {
             return Err(Error::Invalid("program identity"));
+        }
+        if let Some(info) = self.control {
+            image.assets.control = Some(control::open(info, &mut stream)?);
         }
         if let Some(data) = self.data {
             let length = data.size();

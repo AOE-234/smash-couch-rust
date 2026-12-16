@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod archive;
-pub use archive::{ArchiveSet, ProgramData};
+pub use archive::{ArchiveSet, GameInfo, ProgramData};
 mod assets;
 pub use assets::{Assets, Control};
 mod executable;
