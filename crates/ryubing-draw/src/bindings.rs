@@ -7,7 +7,7 @@ use ryubing_dma::{Access, Error, GuestMemory, Result};
 
 pub use ryubing_sampled as sampled;
 
-/// Tightly packed, immutable pixels. No device sees a guest pointer or
+/// Immutable pixels with four-byte row alignment. No device sees a guest pointer or
 /// uninitialized row padding. This is rebuilt on each draw from live memory.
 pub struct Image {
     pub(crate) description: sampled::Sampled,
@@ -31,6 +31,7 @@ const TEXTURE_TABLE: u32 = 0x1574;
 const TEXTURE_SLOT: u32 = 0x2608;
 const SLOTS: usize = 18;
 const MAX_BYTES: u32 = 65536;
+const MAX_IMAGE: usize = 32 * 1024 * 1024;
 const LIMIT: u64 = 1 << 40;
 
 pub use ryubing_shader_msl::Stage;
@@ -209,7 +210,14 @@ impl Bindings {
         let sampler = record(indices.sampler)?;
         let desc = sampled::decode(&texture, &sampler)
             .map_err(|_| Error::Unsupported("2D texture descriptor"))?;
-        if desc.width > 8192 || desc.height > 8192 || desc.span_bytes > 32 * 1024 * 1024 {
+        let decoded = desc.upload_bytes().map_err(|_| Error::Limit)?;
+        // Check the expanded allocation before even reading the image. A
+        // 32 MiB encoded texture could otherwise expand to 256 MiB.
+        if desc.width > 8192
+            || desc.height > 8192
+            || desc.span_bytes > MAX_IMAGE as u64
+            || decoded > MAX_IMAGE
+        {
             return Err(Error::Limit);
         }
         let end = desc
@@ -225,15 +233,20 @@ impl Bindings {
         memory.check_copy(desc.base..end, target)?;
         let size = desc.span_bytes as usize;
         memory.check(desc.base, size, Access::Read)?;
-        let mut raw = vec![0; size];
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(size).map_err(|_| Error::Limit)?;
+        raw.resize(size, 0);
         memory.read(desc.base, &mut raw)?;
-        let row = desc.width as usize * 4;
-        let packed = row * desc.height as usize;
-        let pixels = match desc.layout {
+        let (row, rows) = desc.stored_rows();
+        let packed = row.checked_mul(rows).ok_or(Error::Size)?;
+        let ordered = match desc.layout {
             Layout::Linear { pitch } => {
                 let stride = pitch as usize;
+                if row > stride || stride.checked_mul(rows) != Some(raw.len()) {
+                    return Err(Error::Layout);
+                }
                 if stride != row {
-                    for y in 1..desc.height as usize {
+                    for y in 1..rows {
                         raw.copy_within(y * stride..y * stride + row, y * row);
                     }
                     raw.truncate(packed);
@@ -241,13 +254,30 @@ impl Bindings {
                 raw
             }
             Layout::BlockLinear { gob_blocks_y } => {
-                sampled::tiled_layout(desc.width, desc.height, gob_blocks_y)
+                let linear = desc
+                    .tiled_layout(gob_blocks_y)
                     .map_err(|_| Error::Layout)?
                     .unswizzle(&raw)
-                    .map_err(|_| Error::Layout)?
+                    .map_err(|_| Error::Layout)?;
+                drop(raw);
+                linear
             }
         };
-        if pixels.len() != packed {
+        if ordered.len() != packed {
+            return Err(Error::Size);
+        }
+        let pixels = if let Some(c) = desc.format.codec() {
+            c.decode(
+                &ordered,
+                desc.width as usize,
+                desc.height as usize,
+                MAX_IMAGE,
+            )
+            .map_err(|_| Error::Layout)?
+        } else {
+            ordered
+        };
+        if pixels.len() != decoded {
             return Err(Error::Size);
         }
         Ok(Image {
@@ -281,10 +311,10 @@ mod tests {
     use super::*;
     use ryubing_dma::Kind;
 
-    struct Ram([u8; 64]);
-    impl GuestMemory for Ram {
+    struct Ram<const N: usize>([u8; N]);
+    impl<const N: usize> GuestMemory for Ram<N> {
         fn check(&self, a: u64, n: usize, _: Access) -> Result<()> {
-            if a.checked_add(n as u64).is_some_and(|end| end <= 64) {
+            if a.checked_add(n as u64).is_some_and(|end| end <= N as u64) {
                 Ok(())
             } else {
                 Err(Error::Bounds)
@@ -306,6 +336,77 @@ mod tests {
         fn timestamp(&mut self) -> u64 {
             0
         }
+    }
+
+    #[test]
+    fn compressed_samples_ignore_pitch_padding_and_refresh_after_a_write() {
+        for tiled in [false, true] {
+            let mut b = Bindings {
+                textures: [0, 256, 0],
+                samplers: [0, 512, 0],
+                ..Default::default()
+            };
+            b.slots[4][0] = Some(Buffer { base: 0, bytes: 16 });
+            let mut m = Ram([0; 2048]);
+            let words = |w: [u32; 8]| w.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            let layout = if tiled { 0x0060_0000 } else { 0x0040_0000 };
+            let pitch = if tiled { 0x10 } else { 1 };
+            let descriptor = words([
+                0x58d24924, 1024, layout, pitch, 0x00c00002, 0x80000004, 0, 0,
+            ]);
+            m.write(256, &descriptor).unwrap();
+            m.write(512, &words([0x200a, 0x51, 0, 0, 0, 0, 0, 0]))
+                .unwrap();
+            m.0[1024..1536].fill(0xa5);
+            m.write(1024, &[0, 0xf8, 0, 0, 0, 0, 0, 0]).unwrap();
+            let second = if tiled { 1040 } else { 1056 };
+            m.write(second, &[0x1f, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+            let image = b.image(0, 1792..1824, &mut m).unwrap();
+            assert!(image.description().srgb);
+            assert_eq!(image.description().stored_rows(), (8, 2));
+            assert_eq!(image.pixels().len(), 60);
+            assert_eq!(&image.pixels()[..48], &[255, 0, 0, 255].repeat(12));
+            assert_eq!(&image.pixels()[48..], &[0, 0, 255, 255].repeat(3));
+            m.write(second, &[0xe0, 0x07]).unwrap();
+            let next = b.image(0, 1792..1824, &mut m).unwrap();
+            assert_eq!(&next.pixels()[48..], &[0, 255, 0, 255].repeat(3));
+            assert_eq!(&image.pixels()[48..], &[0, 0, 255, 255].repeat(3));
+            assert!(matches!(
+                b.image(0, 1024..1100, &mut m),
+                Err(Error::Overlap)
+            ));
+        }
+    }
+
+    #[test]
+    fn huge_decompression_stops_before_reading_or_touching_a_destination() {
+        let mut b = Bindings {
+            textures: [0, 256, 0],
+            samplers: [0, 512, 0],
+            ..Default::default()
+        };
+        b.slots[4][0] = Some(Buffer { base: 0, bytes: 16 });
+        let mut m = Ram([0; 1024]);
+        let words = |w: [u32; 8]| w.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        m.write(
+            256,
+            &words([
+                0x58d24924,
+                0x10000,
+                0x0040_0000,
+                512,
+                0x00801fff,
+                0x80001fff,
+                0,
+                0,
+            ]),
+        )
+        .unwrap();
+        m.write(512, &words([0x0a, 0x51, 0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        let before = m.0;
+        assert!(matches!(b.image(0, 768..832, &mut m), Err(Error::Limit)));
+        assert_eq!(m.0, before);
     }
 
     #[test]

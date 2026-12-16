@@ -8,12 +8,56 @@
 
 const ADDRESS_LIMIT: u64 = 1 << 40;
 const DESCRIPTOR_SIZE: u64 = 32;
-const BYTES_PER_PIXEL: u32 = 4;
+pub use ryubing_texture::bc::Bc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Rgba8Unorm,
     Bgra8Unorm,
+    Bc { codec: Bc, blue_first: bool },
+}
+
+impl Format {
+    pub fn codec(self) -> Option<Bc> {
+        match self {
+            Self::Bc { codec, .. } => Some(codec),
+            _ => None,
+        }
+    }
+    pub fn pixel_bytes(self) -> usize {
+        self.codec().map_or(4, Bc::channels)
+    }
+
+    /// Dimensions of the stored level in block units and bytes per unit.
+    fn storage(self, width: u32, height: u32) -> [u32; 3] {
+        if let Some(c) = self.codec() {
+            [
+                width.div_ceil(4),
+                height.div_ceil(4),
+                c.block_bytes() as u32,
+            ]
+        } else {
+            [width, height, 4]
+        }
+    }
+    fn tiled(
+        self,
+        width: u32,
+        height: u32,
+        gob_blocks_y: u32,
+    ) -> Result<ryubing_texture::Layout, Error> {
+        let mut texture = ryubing_texture::Texture::new(
+            width as usize,
+            height as usize,
+            self.codec().map_or(4, Bc::block_bytes),
+        );
+        if self.codec().is_some() {
+            texture.block_width = 4;
+            texture.block_height = 4;
+        }
+        texture.gob_y = gob_blocks_y as usize;
+        texture.layout().map_err(|_| Error::InvalidTextureSpan)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +94,8 @@ pub struct Sampled {
     pub layout: Layout,
     /// Effective channel order after the descriptor swizzle.
     pub format: Format,
+    /// The texture and its sampler must both request conversion.
+    pub srgb: bool,
     pub min_filter: Filter,
     pub mag_filter: Filter,
     pub mip_filter: MipFilter,
@@ -214,13 +260,20 @@ fn words(bytes: &[u8; 32]) -> [u32; 8] {
 }
 
 fn decode_format(word: u32) -> Result<Format, Error> {
-    // FormatTable.A8B8G8R8Unorm, with all four component types UNORM.
-    // Bit 31 is significant because packed RGBA8 aliases R32Uint.
+    // FormatTable and TextureDescriptor.UnpackFormat. Packed aliases with
+    // bit 31 set and other component types remain distinct.
     let encoded = word & 0x8007_ffff;
-    if encoded != 0x0002_4908 {
-        return Err(Error::UnsupportedFormat(encoded));
-    }
-
+    let codec = match encoded {
+        0x24908 => None,
+        0x24924 => Some(Bc::Bc1),
+        0x24925 => Some(Bc::Bc2),
+        0x24926 => Some(Bc::Bc3),
+        0x24927 => Some(Bc::Bc4),
+        0x124a7 => Some(Bc::Bc4Signed),
+        0x24928 => Some(Bc::Bc5),
+        0x124a8 => Some(Bc::Bc5Signed),
+        _ => return Err(Error::UnsupportedFormat(encoded)),
+    };
     let channels = [
         (word >> 19) & 7,
         (word >> 22) & 7,
@@ -228,6 +281,14 @@ fn decode_format(word: u32) -> Result<Format, Error> {
         (word >> 28) & 7,
     ];
 
+    if let Some(codec) = codec {
+        let blue_first = match (codec.channels(), channels) {
+            (_, [2, 3, 4, 5]) | (1, [2, 0, 0, 7]) | (2, [2, 3, 0, 7]) => false,
+            (4, [4, 3, 2, 5]) => true,
+            _ => return Err(Error::UnsupportedSwizzle(channels)),
+        };
+        return Ok(Format::Bc { codec, blue_first });
+    }
     match channels {
         [2, 3, 4, 5] => Ok(Format::Rgba8Unorm),
         [4, 3, 2, 5] => Ok(Format::Bgra8Unorm),
@@ -240,9 +301,33 @@ pub fn tiled_layout(
     height: u32,
     gob_blocks_y: u32,
 ) -> Result<ryubing_texture::Layout, Error> {
-    let mut texture = ryubing_texture::Texture::new(width as usize, height as usize, 4);
-    texture.gob_y = gob_blocks_y as usize;
-    texture.layout().map_err(|_| Error::InvalidTextureSpan)
+    Format::Rgba8Unorm.tiled(width, height, gob_blocks_y)
+}
+
+impl Sampled {
+    /// Encoded row size without pitch padding, and the number of block rows.
+    pub fn stored_rows(self) -> (usize, usize) {
+        let [width, height, unit] = self.format.storage(self.width, self.height);
+        (width as usize * unit as usize, height as usize)
+    }
+    pub fn tiled_layout(self, gob_blocks_y: u32) -> Result<ryubing_texture::Layout, Error> {
+        self.format.tiled(self.width, self.height, gob_blocks_y)
+    }
+    pub fn upload_stride(self) -> Result<usize, Error> {
+        if let Some(c) = self.format.codec() {
+            c.stride(self.width as usize)
+                .map_err(|_| Error::InvalidTextureSpan)
+        } else {
+            (self.width as usize)
+                .checked_mul(4)
+                .ok_or(Error::InvalidTextureSpan)
+        }
+    }
+    pub fn upload_bytes(self) -> Result<usize, Error> {
+        self.upload_stride()?
+            .checked_mul(self.height as usize)
+            .ok_or(Error::InvalidTextureSpan)
+    }
 }
 
 fn decode_layout(
@@ -250,10 +335,10 @@ fn decode_layout(
     word3: u32,
     width: u32,
     height: u32,
+    format: Format,
 ) -> Result<(Layout, u64), Error> {
-    let row_bytes = width
-        .checked_mul(BYTES_PER_PIXEL)
-        .ok_or(Error::InvalidTextureSpan)?;
+    let [columns, rows, unit] = format.storage(width, height);
+    let row_bytes = columns.checked_mul(unit).ok_or(Error::InvalidTextureSpan)?;
 
     match descriptor_type {
         2 => {
@@ -263,7 +348,7 @@ fn decode_layout(
             }
 
             let size = u64::from(pitch)
-                .checked_mul(u64::from(height))
+                .checked_mul(u64::from(rows))
                 .ok_or(Error::InvalidTextureSpan)?;
 
             Ok((Layout::Linear { pitch }, size))
@@ -281,7 +366,7 @@ fn decode_layout(
             let gob_blocks_y = 1u32 << y_log2;
             // SizeCalculator shortens level zero for small sampled images.
             // Presentation surfaces follow a different, fixed-height rule.
-            let size = tiled_layout(width, height, gob_blocks_y)?.guest_size() as u64;
+            let size = format.tiled(width, height, gob_blocks_y)?.guest_size() as u64;
             Ok((Layout::BlockLinear { gob_blocks_y }, size))
         }
         other => Err(Error::UnsupportedDescriptorType(other)),
@@ -315,7 +400,10 @@ pub fn decode(texture: &[u8; 32], sampler: &[u8; 32]) -> Result<Sampled, Error> 
 
     let format = decode_format(t[0])?;
 
-    if t[4] & (1 << 22) != 0 || s[0] & (1 << 13) != 0 {
+    // TexturePool.GetForBinding uses a linear view when the sampler
+    // disables sRGB. Single and dual channel formats have no sRGB view.
+    let srgb = t[4] & (1 << 22) != 0 && s[0] & (1 << 13) != 0;
+    if srgb && format.pixel_bytes() != 4 {
         return Err(Error::Srgb);
     }
 
@@ -349,7 +437,7 @@ pub fn decode(texture: &[u8; 32], sampler: &[u8; 32]) -> Result<Sampled, Error> 
     let height = (t[5] & 0xffff) + 1;
     let descriptor_type = (t[2] >> 21) & 7;
 
-    let (layout, span_bytes) = decode_layout(descriptor_type, t[3], width, height)?;
+    let (layout, span_bytes) = decode_layout(descriptor_type, t[3], width, height, format)?;
 
     if !valid_span(base, span_bytes) {
         return Err(Error::InvalidTextureSpan);
@@ -399,6 +487,7 @@ pub fn decode(texture: &[u8; 32], sampler: &[u8; 32]) -> Result<Sampled, Error> 
         height,
         layout,
         format,
+        srgb,
         min_filter,
         mag_filter,
         mip_filter,
@@ -512,6 +601,75 @@ mod tests {
     }
 
     #[test]
+    fn srgb_needs_both_permissions_and_a_matching_color_format() {
+        for texture in [false, true] {
+            for sampler in [false, true] {
+                let mut tic = LINEAR;
+                let mut tsc = POINT;
+                tic[4] |= u32::from(texture) << 22;
+                tsc[0] |= u32::from(sampler) << 13;
+                for fmt in [0x24908, 0x24924, 0x24925, 0x24926] {
+                    tic[0] = 0x58d00000 | fmt;
+                    assert_eq!(sample(tic, tsc).unwrap().srgb, texture && sampler);
+                }
+                tic[0] = 0x58d24927;
+                assert_eq!(sample(tic, tsc).is_err(), texture && sampler);
+            }
+        }
+    }
+
+    #[test]
+    fn one_level_compressed_layouts_use_blocks_for_size_and_pixels_for_output() {
+        use Bc::*;
+        for (id, c) in [
+            (0x24924, Bc1),
+            (0x24925, Bc2),
+            (0x24926, Bc3),
+            (0x24927, Bc4),
+            (0x124a7, Bc4Signed),
+            (0x24928, Bc5),
+            (0x124a8, Bc5Signed),
+        ] {
+            let mut t = LINEAR;
+            t[0] = 0x58d00000 | id;
+            t[3] = 3;
+            t[4] = 0x0080_0010;
+            t[5] = 0x8000_0008;
+            let desc = sample(t, POINT).unwrap();
+            assert_eq!(desc.format.codec(), Some(c));
+            assert_eq!(desc.stored_rows(), (5 * c.block_bytes(), 3));
+            assert_eq!(desc.span_bytes, 3 * 96);
+            assert_eq!(
+                desc.upload_bytes().unwrap(),
+                (17 * c.channels()).next_multiple_of(4) * 9
+            );
+            t[3] = 1;
+            assert_eq!(sample(t, POINT), Err(Error::InvalidPitch(32)));
+            t[2] = 0x0060_0000;
+            t[3] = 0x10;
+            let tiled = sample(t, POINT).unwrap();
+            assert_eq!(
+                tiled.span_bytes,
+                if c.block_bytes() == 8 { 512 } else { 1024 }
+            );
+        }
+    }
+
+    #[test]
+    fn swizzle_masks_remain_format_specific() {
+        for (id, canonical) in [(0x24927, 0x70100000), (0x24928, 0x70d00000)] {
+            let mut t = LINEAR;
+            t[0] = canonical | id;
+            assert!(sample(t, POINT).is_ok());
+            t[0] = 0x54e00000 | id;
+            assert!(matches!(
+                sample(t, POINT),
+                Err(Error::UnsupportedSwizzle(_))
+            ));
+        }
+    }
+
+    #[test]
     fn malformed_textures() {
         for (index, mask) in [
             (0, 1),
@@ -520,7 +678,6 @@ mod tests {
             (2, 1 << 8),
             (2, 1 << 22),
             (3, 1 << 28),
-            (4, 1 << 22),
             (4, 1 << 23),
             (5, 1 << 16),
             (5, 1 << 31),
@@ -553,7 +710,6 @@ mod tests {
             (0, 3 << 3),
             (0, 3 << 6),
             (0, 1 << 9),
-            (0, 1 << 13),
             (0, 1 << 20),
             (1, 0x50),
             (1, 0x53),

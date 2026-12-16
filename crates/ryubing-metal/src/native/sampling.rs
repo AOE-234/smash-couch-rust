@@ -1,10 +1,10 @@
-//! Convert checked, tightly packed Maxwell images to a single 2D Metal
+//! Convert checked, four-byte aligned Maxwell images to a single 2D Metal
 //! texture and sampler. Source pixels are always refreshed on a new draw.
 
 use super::*;
 use ryubing_draw::bindings::{
     Image,
-    sampled::{AddressMode, Filter, Format, MipFilter, Sampled},
+    sampled::{AddressMode, Bc, Filter, Format, MipFilter, Sampled},
 };
 
 fn address(value: AddressMode) -> MTLSamplerAddressMode {
@@ -27,13 +27,41 @@ pub(super) struct Source {
     sampler: Object<dyn MTLSamplerState>,
 }
 
+fn pixel_format(format: Format, srgb: bool) -> Result<MTLPixelFormat> {
+    use MTLPixelFormat as Pixel;
+    let blue = match format {
+        Format::Rgba8Unorm => false,
+        Format::Bgra8Unorm => true,
+        Format::Bc {
+            codec: Bc::Bc1 | Bc::Bc2 | Bc::Bc3,
+            blue_first,
+        } => blue_first,
+        Format::Bc {
+            codec,
+            blue_first: false,
+        } if !srgb => {
+            return Ok(match codec {
+                Bc::Bc4 => Pixel::R8Unorm,
+                Bc::Bc4Signed => Pixel::R8Snorm,
+                Bc::Bc5 => Pixel::RG8Unorm,
+                Bc::Bc5Signed => Pixel::RG8Snorm,
+                _ => return Err(Error::Format),
+            });
+        }
+        _ => return Err(Error::Format),
+    };
+    Ok(match (blue, srgb) {
+        (false, false) => Pixel::RGBA8Unorm,
+        (false, true) => Pixel::RGBA8Unorm_sRGB,
+        (true, false) => Pixel::BGRA8Unorm,
+        (true, true) => Pixel::BGRA8Unorm_sRGB,
+    })
+}
+
 impl Source {
     fn new(device: &Device, info: Sampled) -> Result<Self> {
-        let format = match info.format {
-            Format::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
-            Format::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
-        };
-        // SAFETY: prepare checked both extents and complete four-byte texels.
+        let format = pixel_format(info.format, info.srgb)?;
+        // SAFETY: prepare checked both dimensions and the full decoded span.
         let td = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 format,
@@ -78,9 +106,10 @@ impl Source {
         let info = image.description();
         let width = info.width as usize;
         let height = info.height as usize;
+        let stride = info.upload_stride().map_err(|_| Error::Extent)?;
         if !(1..=8192).contains(&width)
             || !(1..=8192).contains(&height)
-            || width * height * 4 != image.pixels().len()
+            || stride.checked_mul(height) != Some(image.pixels().len())
         {
             return Err(Error::Extent);
         }
@@ -107,7 +136,7 @@ impl Source {
         unsafe {
             source
                 .texture
-                .replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, width * 4);
+                .replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, stride);
         }
         Ok(source)
     }
@@ -118,6 +147,51 @@ impl Source {
         unsafe {
             encoder.setFragmentTexture_atIndex(Some(&self.texture), 0);
             encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoded_color_and_single_or_dual_channels_select_the_matching_metal_view() {
+        use MTLPixelFormat as P;
+        for codec in [Bc::Bc1, Bc::Bc2, Bc::Bc3] {
+            for (blue_first, srgb, expected) in [
+                (false, false, P::RGBA8Unorm),
+                (true, false, P::BGRA8Unorm),
+                (false, true, P::RGBA8Unorm_sRGB),
+                (true, true, P::BGRA8Unorm_sRGB),
+            ] {
+                assert_eq!(
+                    pixel_format(Format::Bc { codec, blue_first }, srgb).unwrap(),
+                    expected
+                );
+            }
+        }
+        for (codec, want) in [
+            (Bc::Bc4, P::R8Unorm),
+            (Bc::Bc4Signed, P::R8Snorm),
+            (Bc::Bc5, P::RG8Unorm),
+            (Bc::Bc5Signed, P::RG8Snorm),
+        ] {
+            let fmt = Format::Bc {
+                codec,
+                blue_first: false,
+            };
+            assert_eq!(pixel_format(fmt, false).unwrap(), want);
+            assert_eq!(pixel_format(fmt, true), Err(Error::Format));
+            assert_eq!(
+                pixel_format(
+                    Format::Bc {
+                        codec,
+                        blue_first: true
+                    },
+                    false
+                ),
+                Err(Error::Format)
+            );
         }
     }
 }
