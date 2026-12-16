@@ -3,6 +3,15 @@
 
 pub mod pixel;
 
+/// Layout shared by display capture and Metal conversion. A scanout
+/// surface uses the programmed block height even for very short pictures.
+/// Mipmapped textures use the separate level-dependent calculation.
+pub fn scanout_layout(width: u32, height: u32, gob_y: usize) -> Result<Layout> {
+    let mut tex = Texture::new(width as usize, height as usize, 4);
+    tex.gob_y = gob_y;
+    tex.pitched(mul(width as usize, 4)?)
+}
+
 #[cfg(test)]
 mod tests;
 

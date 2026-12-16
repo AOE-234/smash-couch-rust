@@ -7,7 +7,7 @@ mod native;
 #[cfg(target_os = "macos")]
 pub use native::*;
 
-use ryubing_texture::Texture;
+use ryubing_texture::scanout_layout;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -206,9 +206,7 @@ impl<'a> Frame<'a> {
         {
             return Err(Error::Extent);
         }
-        let mut tex = Texture::new(width as usize, height as usize, 4);
-        tex.gob_y = gob_y;
-        let layout = tex.layout().map_err(|_| Error::Extent)?;
+        let layout = scanout_layout(width, height, gob_y).map_err(|_| Error::Extent)?;
         if layout.host_size() > 256 * 1024 * 1024 {
             return Err(Error::Extent);
         }
@@ -256,6 +254,18 @@ mod tests {
         q.request(0, 0);
         assert_eq!(q.take(), Some((1280, 720)));
         assert_eq!(q.take(), None);
+    }
+    #[test]
+    fn short_block_linear_surface_keeps_its_programmed_height() {
+        let layout = scanout_layout(32, 8, 4).unwrap();
+        assert_eq!(layout.guest_size(), 4096);
+        let mut pixels = vec![0; layout.guest_size()];
+        pixels[512..516].copy_from_slice(&[1, 2, 3, 4]);
+        pixels[2048..2052].copy_from_slice(&[5, 6, 7, 8]);
+        let format = Format::R8G8B8A8Unorm;
+        let picture = Frame::block_linear(32, 8, format, 4, &pixels).unwrap();
+        assert_eq!(&picture.pixels()[64..68], &[5, 6, 7, 8]);
+        assert!(Frame::block_linear(32, 8, format, 4, &pixels[..1024]).is_err());
     }
     #[test]
     fn bounded_upload() {

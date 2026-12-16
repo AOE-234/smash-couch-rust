@@ -911,7 +911,7 @@ impl BufferQueue {
         }
         Ok(())
     }
-    fn free_slot(&mut self) -> Result<(usize, bool)> {
+    fn free_slot(&mut self, needs_backing: bool) -> Result<(usize, bool)> {
         self.live()?;
         let n = self.max_count();
         let mut release_all = false;
@@ -921,17 +921,27 @@ impl BufferQueue {
                 release_all = true;
             }
         }
-        let slots = &self.slots[..n];
-        let held = slots.iter().filter(|s| s.state == State::Dequeued).count();
+        // A preallocation count is a capacity, not a highest slot number.
+        // Slot 7 can be the only backed buffer. Do not pick an unbacked
+        // hole before it, and count ownership across the whole table.
+        let held = self
+            .slots
+            .iter()
+            .filter(|s| s.state == State::Dequeued)
+            .count();
         if (self.override_count == 0 && held != 0) || (self.has_queued && held >= n) {
             return Err(Error::InvalidOperation);
         }
         if self.pending.len() > n || self.limit_holds() {
             return Err(Error::WouldBlock);
         }
-        let i = slots
+        let backed = needs_backing && self.slots.iter().any(|s| s.buffer.is_some());
+        let i = self
+            .slots
             .iter()
             .enumerate()
+            .filter(|(i, s)| if backed { s.buffer.is_some() } else { *i < n })
+            .take(n)
             .filter(|(_, s)| s.state == State::Free)
             .min_by_key(|(_, s)| s.number)
             .map(|(i, _)| i)
@@ -940,7 +950,7 @@ impl BufferQueue {
     }
     pub fn dequeue(&mut self, input: DequeueInput) -> Result<Dequeued> {
         input.validate()?;
-        let (i, release_all_buffers) = self.free_slot()?;
+        let (i, release_all_buffers) = self.free_slot(true)?;
         let (w, h) = if input.width == 0 {
             (self.width, self.height)
         } else {
@@ -986,7 +996,7 @@ impl BufferQueue {
         Ok(())
     }
     pub fn attach(&mut self, buffer: GraphicBuffer) -> Result<Dequeued> {
-        let (i, release_all_buffers) = self.free_slot()?;
+        let (i, release_all_buffers) = self.free_slot(false)?;
         self.slots[i] = Slot {
             state: State::Dequeued,
             requested: true,
@@ -1144,6 +1154,7 @@ impl BufferQueue {
             return;
         }
         if let Some(slot) = self.slots.get_mut(id.slot)
+            && slot.state == State::Free
             && slot.number == id.number
             && slot.presentation_time == 0
         {
@@ -1329,6 +1340,33 @@ mod tests {
         assert_eq!(q.history(2).unwrap()[1].frame_number, 2);
     }
 
+    #[test]
+    fn sparse_preallocation_uses_backed_slots_even_after_removal() {
+        let mut q = queue_with(0);
+        let add = |id| Some(GraphicBuffer::parse(&blob(id)).unwrap());
+        q.preallocate(7, add(17)).unwrap();
+        let d = q.dequeue(DequeueInput::default()).unwrap();
+        assert_eq!(d.slot, 7);
+        assert!(q.dequeue(DequeueInput::default()).is_err());
+        q.cancel(7, Fence::default()).unwrap();
+        q.preallocate(1, add(11)).unwrap();
+        assert_eq!(q.dequeue(DequeueInput::default()).unwrap().slot, 1);
+        q.cancel(1, Fence::default()).unwrap();
+        q.preallocate(1, None).unwrap();
+        assert_eq!(q.dequeue(DequeueInput::default()).unwrap().slot, 7);
+    }
+    #[test]
+    fn a_display_receipt_during_dequeue_updates_only_history() {
+        let mut q = queue_with(1);
+        submit(&mut q, false, 100);
+        let old = q.acquire(0).unwrap();
+        q.release(old.id, Fence::default()).unwrap();
+        let next = q.dequeue(DequeueInput::default()).unwrap();
+        assert_eq!(next.slot, old.id.slot);
+        q.record_presented(old.id, 201);
+        assert_eq!(q.slot_info(next.slot).unwrap().presentation_time, 0);
+        assert_eq!(q.history(1).unwrap()[0].presentation_time, 201);
+    }
     #[test]
     fn a_late_display_receipt_cannot_stamp_the_next_picture() {
         let mut q = queue_with(2);

@@ -8,7 +8,7 @@ use ryubing_fifo::{self as fifo, Bus, Engine};
 use ryubing_nvmap::{Backing, Driver, GpfifoEntry};
 use ryubing_surface::{BufferQueue, Frame, Rect, transform};
 use ryubing_sync as sync;
-use ryubing_texture::Texture;
+use ryubing_texture::scanout_layout;
 
 const MAX_TRANSFER: usize = 32 * 1024 * 1024;
 const MAX_INLINE: usize = 4 * 1024 * 1024;
@@ -224,16 +224,16 @@ impl Bus for Devices<'_> {
         }
     }
     fn inline_data(&mut self, engine: Engine, words: &[u32]) -> fifo::Result<()> {
-        let used = match engine {
+        // Both the scalar DATA method and the original span upload ignore
+        // trailing words after completing the configured transfer. Propagate
+        // actual engine errors without failing an already committed upload.
+        match engine {
             Engine::InlineToMemory => self.inline.load_inline_data(words, &mut self.mmu),
             Engine::ThreeD => self.color.load_inline_data(words, &mut self.mmu),
             _ => return Err(fifo::Error::Bus("This engine cannot stream data yet.")),
         }
-        .map_err(convert)?;
-        if used != words.len() {
-            return Err(fifo::Error::Bus("The upload had extra command words."));
-        }
-        Ok(())
+        .map(|_| ())
+        .map_err(convert)
     }
 }
 
@@ -376,9 +376,9 @@ impl Scanout {
             ),
             3 if s.block_height_log2 <= 5 => {
                 let n = 1usize << s.block_height_log2;
-                let mut tex = Texture::new(width as usize, height as usize, 4);
-                tex.gob_y = n;
-                let bytes = tex.layout().map_err(|_| Error::Format)?.guest_size();
+                let bytes = scanout_layout(width, height, n)
+                    .map_err(|_| Error::Format)?
+                    .guest_size();
                 (Some(n), bytes)
             }
             _ => return Err(Error::Format),
@@ -604,6 +604,33 @@ mod tests {
         ] {
             packet(3, reg, value)
         }
+        // Scalar and batched inline writes must have the same visible result
+        // when a packet contains surplus data. Each destination is four bytes.
+        for delta in [16, 24] {
+            use dma::inline::*;
+            let target = dst + delta;
+            for (reg, value) in [
+                (LINE_LENGTH, 4),
+                (LINE_COUNT, 1),
+                (OUT_UPPER, (target >> 32) as u32),
+                (OUT_LOWER, target as u32),
+                (PITCH_OUT, 4),
+                (LAUNCH, LINEAR),
+            ] {
+                packet(2, reg, value);
+            }
+            if delta == 16 {
+                packet(2, DATA, 0x44332211);
+                packet(2, DATA, 0xaabbccdd);
+            }
+        }
+        for word in [
+            (3u32 << 29) | (2 << 16) | (2 << 13) | (dma::inline::DATA >> 2),
+            0x44332211,
+            0xaabbccdd,
+        ] {
+            words.extend_from_slice(&word.to_le_bytes());
+        }
         memory.write(PAGE, &words).unwrap();
         let entry = GpfifoEntry(base | ((words.len() as u64 / 4) << 42));
         let mut channel = Channel::new().unwrap();
@@ -623,6 +650,12 @@ mod tests {
             .unwrap();
         assert_eq!(memory.bytes::<4>(2 * PAGE).unwrap(), [255, 128, 64, 255]);
         assert_eq!(memory.bytes::<4>(3 * PAGE).unwrap(), [255, 128, 64, 255]);
+        for delta in [16, 24] {
+            assert_eq!(
+                memory.bytes::<8>(3 * PAGE + delta).unwrap(),
+                [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]
+            );
+        }
         assert!(matches!(
             channel.submit(
                 &driver,
