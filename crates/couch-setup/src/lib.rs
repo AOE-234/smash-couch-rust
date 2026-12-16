@@ -9,12 +9,14 @@ mod checks;
 mod error;
 mod files;
 mod firmware;
+mod preferences;
 mod runtime;
 mod transaction;
 
 pub use checks::{check_game, check_keys};
 pub use error::{Result, SetupError};
 pub use firmware::check_firmware_zip;
+pub use preferences::Preferences;
 pub use runtime::{LaunchGate, RUNTIME_MANIFEST, RUNTIME_SHA256, VerifiedPlayer, verify_runtime};
 
 use files::{Dir, invalid, read_capped};

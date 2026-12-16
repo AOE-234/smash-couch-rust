@@ -5,6 +5,10 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SetupError {
+    #[error(
+        "Your saved player names could not be read. You can still use this window with temporary names."
+    )]
+    Preferences,
     #[error("Close the other Smash Couch window, then open this one again.")]
     Busy,
     #[error(
