@@ -806,6 +806,7 @@ version = "0.1.0"
 name = "ryubing-shader-msl"
 version = "0.1.0"
 dependencies = [
+ "ryubing-shader-graph",
  "ryubing-shader-isa",
 ]
 

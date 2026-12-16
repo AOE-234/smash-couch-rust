@@ -31,6 +31,7 @@
 //!
 //! Translation performs no GPU work and has no external resource bindings.
 
+use ryubing_shader_graph::{ShaderStage, parse_graphics};
 use ryubing_shader_isa::{Decoded, decode};
 use std::fmt;
 
@@ -85,6 +86,7 @@ impl std::error::Error for Error {}
 
 use ErrorKind::*;
 
+const PROLOGUE: &str = "#include <metal_stdlib>\nusing namespace metal;\n\n";
 const RZ: usize = 255;
 const PT: u64 = 7 << 16;
 const PREDICATE: u64 = 0xf << 16;
@@ -371,7 +373,7 @@ impl Translator {
     }
 
     fn finish(self, stage: Stage) -> Result<String, ErrorKind> {
-        let mut source = String::from("#include <metal_stdlib>\nusing namespace metal;\n\n");
+        let mut source = String::from(PROLOGUE);
 
         match stage {
             Stage::Vertex => {
@@ -469,6 +471,17 @@ fn vector(values: &[Option<Value>], incomplete: ErrorKind) -> Result<String, Err
 /// The caller is responsible for ensuring that a fragment stage using IPA
 /// is paired with a vertex stage writing the corresponding color varying.
 pub fn translate(stage: Stage, ops: &[Decoded]) -> Result<String, Error> {
+    compile(stage, ops).map(|stage| stage.source)
+}
+
+struct Compiled {
+    source: String,
+    position: bool,
+    color: bool,
+    writes_color: bool,
+}
+
+fn compile(stage: Stage, ops: &[Decoded]) -> Result<Compiled, Error> {
     if ops.len() > MAX_INSTRUCTIONS {
         return Err(Error {
             index: MAX_INSTRUCTIONS,
@@ -504,7 +517,16 @@ pub fn translate(stage: Stage, ops: &[Decoded]) -> Result<String, Error> {
                 return Err(error(UnsupportedEncoding));
             }
 
-            return translator.finish(stage).map_err(error);
+            let position = translator.reads_position;
+            let color = translator.reads_color;
+            let writes_color = translator.color.iter().all(Option::is_some);
+            let source = translator.finish(stage).map_err(error)?;
+            return Ok(Compiled {
+                source,
+                position,
+                color,
+                writes_color,
+            });
         }
 
         translator.instruction(stage, index, op).map_err(error)?;
@@ -514,6 +536,97 @@ pub fn translate(stage: Stage, ops: &[Decoded]) -> Result<String, Error> {
         index: ops.len(),
         kind: MissingExit,
     })
+}
+
+/// The renderer only accepts output built from validated guest instructions.
+/// There is deliberately no constructor that accepts arbitrary Metal source.
+pub struct Program {
+    source: String,
+    position: bool,
+    color: bool,
+    lengths: [usize; 2],
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    Layout(Stage),
+    UnsupportedStage(Stage),
+    Flow(Stage),
+    Translation(Stage, Error),
+    MissingColor,
+    TooLarge,
+}
+/// Bound discovery before allocating a graph for either stage. A complete
+/// script of 1,024 instructions includes at most 342 scheduling words.
+pub const MAX_PROGRAM_BYTES: usize =
+    ryubing_shader_graph::HEADER_SIZE + (MAX_INSTRUCTIONS + MAX_INSTRUCTIONS.div_ceil(3)) * 8;
+
+fn checked(stage: Stage, input: &[u8]) -> Result<(Compiled, usize), LinkError> {
+    if input.len() > MAX_PROGRAM_BYTES {
+        return Err(LinkError::TooLarge);
+    }
+    let graph = parse_graphics(input).map_err(|_| LinkError::Layout(stage))?;
+    let h = &graph.header;
+    let correct = match stage {
+        Stage::Vertex => h.stage == ShaderStage::Vertex && h.raw_stage == 1,
+        Stage::Fragment => {
+            h.stage == ShaderStage::Fragment
+                && h.omap_targets == 0x0f
+                && !h.omap_sample_mask
+                && !h.omap_depth
+        }
+    };
+    if !correct
+        || h.does_global_store
+        || h.does_load_or_store
+        || h.does_fp64
+        || h.kills_pixels
+        || h.gp_passthrough
+        || h.stream_out_mask != 0
+    {
+        return Err(LinkError::UnsupportedStage(stage));
+    }
+    let ops = graph.straight_line().ok_or(LinkError::Flow(stage))?;
+    let output = compile(stage, &ops).map_err(|e| LinkError::Translation(stage, e))?;
+    Ok((output, graph.bytes_consumed()))
+}
+impl Program {
+    /// Link the two stages using the graphic header's actual stage fields.
+    /// The only interface supported here is a full RGBA target with a
+    /// matching vertex-to-fragment color, or an independent fragment color.
+    pub fn link(vertex: &[u8], fragment: &[u8]) -> Result<Self, LinkError> {
+        let (mut v, vs) = checked(Stage::Vertex, vertex)?;
+        let (f, fs) = checked(Stage::Fragment, fragment)?;
+        if f.color && !v.writes_color {
+            return Err(LinkError::MissingColor);
+        }
+        let body = f
+            .source
+            .strip_prefix(PROLOGUE)
+            .ok_or(LinkError::Layout(Stage::Fragment))?;
+        if v.source.len() + body.len() > MAX_SOURCE_BYTES {
+            return Err(LinkError::TooLarge);
+        }
+        v.source.push_str(body);
+        Ok(Self {
+            source: v.source,
+            position: v.position,
+            color: v.color,
+            lengths: [vs, fs],
+        })
+    }
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn needs_position(&self) -> bool {
+        self.position
+    }
+    pub fn needs_color(&self) -> bool {
+        self.color
+    }
+    /// Exact checked program ranges, excluding bytes after each exit.
+    pub fn lengths(&self) -> [usize; 2] {
+        self.lengths
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +661,57 @@ mod tests {
         END,
     ];
 
+    fn graphics(kind: u32, ops: &[u64]) -> Vec<u8> {
+        let mut b = vec![0u8; 80];
+        b[0..4].copy_from_slice(&(kind << 10).to_le_bytes());
+        if kind == 5 {
+            b[72] = 15;
+        }
+        for group in ops.chunks(3) {
+            b.extend_from_slice(&0u64.to_le_bytes());
+            for word in group {
+                b.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        b
+    }
+    #[test]
+    fn two_real_headers_link_without_external_source_text() {
+        let v = graphics(1, &VERTEX);
+        let f = graphics(5, &FRAGMENT);
+        let p = Program::link(&v, &f).unwrap();
+        assert!(p.needs_position() && p.needs_color());
+        assert_eq!(p.lengths(), [v.len(), f.len()]);
+        assert_eq!(p.source().matches("#include").count(), 1);
+        assert!(p.source().contains("vertex VertexOut vertexMain"));
+        assert!(p.source().contains("fragment FragmentOut fragmentMain"));
+        for n in 0..v.len() {
+            assert!(Program::link(&v[..n], &f).is_err());
+        }
+        for n in 0..f.len() {
+            assert!(Program::link(&v, &f[..n]).is_err());
+        }
+    }
+    #[test]
+    fn varying_target_and_stage_mismatches_stop_before_compilation() {
+        let v = graphics(1, &[VERTEX[0], VERTEX[1], END]);
+        let mut f = graphics(5, &FRAGMENT);
+        assert!(matches!(
+            Program::link(&v, &f),
+            Err(LinkError::MissingColor)
+        ));
+        assert!(Program::link(&f, &v).is_err());
+        f = graphics(5, &CONSTANT);
+        let p = Program::link(&v, &f).unwrap();
+        assert!(p.needs_position() && !p.needs_color());
+        f[72] = 0xf0;
+        assert!(Program::link(&v, &f).is_err());
+        f[72] = 0xf;
+        f[76] = 2;
+        assert!(Program::link(&v, &f).is_err());
+        f.resize(MAX_PROGRAM_BYTES + 1, 0);
+        assert!(matches!(Program::link(&v, &f), Err(LinkError::TooLarge)));
+    }
     fn decoded(words: &[u64]) -> Vec<Decoded> {
         words
             .iter()

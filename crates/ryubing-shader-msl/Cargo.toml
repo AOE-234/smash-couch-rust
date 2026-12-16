@@ -8,3 +8,4 @@ description = "Translate a restricted Maxwell instruction stream to Metal Shadin
 
 [dependencies]
 ryubing-shader-isa = { path = "../ryubing-shader-isa" }
+ryubing-shader-graph = { path = "../ryubing-shader-graph" }
