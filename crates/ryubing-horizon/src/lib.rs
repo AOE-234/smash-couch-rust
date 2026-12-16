@@ -29,6 +29,12 @@ const HEAP: u64 = 0x40_0000_0000;
 const HEAP_SIZE: u64 = 0x1_8000_0000;
 const TLS: u64 = 0x60_0000_0000;
 const STACK_TOP: u64 = 0x70_0000_0000;
+// 39-bit KPageTableBase.Initialize sizes. The interpreter uses one
+// deterministic, non-overlapping layout instead of randomized host maps.
+const STACK_REGION_SIZE: u64 = 0x8000_0000;
+const STACK_REGION: u64 = STACK_TOP - STACK_REGION_SIZE;
+const ALIAS_REGION: u64 = 0x20_0000_0000;
+const ALIAS_REGION_SIZE: u64 = 0x10_0000_0000;
 const MAX_THREADS: usize = 64;
 const PROCESS_ID: u64 = 0x51;
 const QUANTUM: u64 = 4096;
@@ -93,7 +99,6 @@ pub struct Process {
     arbiter: ryubing_arbiter::Arbiter,
     heap_size: u64,
     title_id: u64,
-    stack_size: u64,
     counter: u64,
     next: usize,
     last_thread_id: u64,
@@ -205,7 +210,6 @@ impl Process {
             arbiter: Default::default(),
             heap_size: 0,
             title_id,
-            stack_size,
             counter: 0,
             next: 0,
             last_thread_id: 0,

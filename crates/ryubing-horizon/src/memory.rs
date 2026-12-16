@@ -4,6 +4,9 @@ use ryubing_cpu::Memory;
 use std::collections::{BTreeMap, HashMap};
 
 pub const PAGE: u64 = 0x1000;
+pub const BORROWED: u8 = 1;
+pub const UNCACHED: u8 = 1 << 3;
+pub const PERMISSION_LOCKED: u8 = 1 << 4;
 pub const LIMIT: u64 = 1 << 39;
 const MAX_BLOCKS: usize = 8192;
 const MAX_WRITTEN: usize = 512 * 1024 * 1024 / PAGE as usize;
@@ -44,6 +47,9 @@ pub struct Block {
     pub size: u64,
     pub state: State,
     pub permissions: Permissions,
+    pub attributes: u8,
+    // Only a temporary stack has a matching, inaccessible source range.
+    return_to: Option<u64>,
 }
 impl Block {
     fn end(self) -> u64 {
@@ -54,6 +60,7 @@ impl Block {
         v[0..8].copy_from_slice(&self.start.to_le_bytes());
         v[8..16].copy_from_slice(&self.size.to_le_bytes());
         v[16..20].copy_from_slice(&(self.state as u32).to_le_bytes());
+        v[20] = self.attributes;
         v[24..28].copy_from_slice(&(self.permissions as u32).to_le_bytes());
         v
     }
@@ -120,6 +127,8 @@ impl AddressSpace {
                 start: LIMIT,
                 size: 0u64.wrapping_sub(LIMIT),
                 state: State::Reserved,
+                attributes: 0,
+                return_to: None,
                 permissions: Permissions::None,
             };
         }
@@ -141,6 +150,8 @@ impl AddressSpace {
             start,
             size: end - start,
             state: State::Unmapped,
+            attributes: 0,
+            return_to: None,
             permissions: Permissions::None,
         }
     }
@@ -178,6 +189,8 @@ impl AddressSpace {
                 size,
                 state,
                 permissions,
+                attributes: 0,
+                return_to: None,
             },
         );
         Ok(())
@@ -203,7 +216,11 @@ impl AddressSpace {
     pub fn unmap(&mut self, start: u64, size: u64, expected: State) -> Result<()> {
         let end = Self::range(start, size)?;
         let old = self.blocks.get(&start).ok_or(Fault::Unmapped)?;
-        if old.size != size || old.state != expected {
+        if old.size != size
+            || old.state != expected
+            || old.return_to.is_some()
+            || old.attributes & BORROWED != 0
+        {
             return Err(Fault::Range);
         }
         // Only CodeStatic + RX can be cached. protect and resize_heap
@@ -233,7 +250,10 @@ impl AddressSpace {
         let mut cursor = start;
         while cursor < old_end {
             let b = self.blocks.get(&cursor).ok_or(Fault::Unmapped)?;
-            if b.state != State::Heap || b.end() > old_end {
+            if b.state != State::Heap
+                || b.end() > old_end
+                || (b.end() > end && b.attributes & BORROWED != 0)
+            {
                 return Err(Fault::Range);
             }
             cursor = b.end();
@@ -246,7 +266,7 @@ impl AddressSpace {
                 return Err(Fault::Overlap);
             }
             let last = self.query(old_end - 1);
-            if last.permissions == Permissions::ReadWrite {
+            if last.permissions == Permissions::ReadWrite && last.attributes == 0 {
                 self.blocks
                     .get_mut(&last.start)
                     .ok_or(Fault::Unmapped)?
@@ -270,17 +290,50 @@ impl AddressSpace {
     }
     /// Split one mapping without making writable guest pages executable.
     pub fn protect(&mut self, start: u64, size: u64, value: Permissions) -> Result<()> {
-        let end = Self::range(start, size)?;
-        let b = self.query(start);
-        if end > b.end()
-            || !matches!(b.state, State::Heap | State::CodeMutable)
+        let b = self.within(start, size)?;
+        if !matches!(b.state, State::Heap | State::CodeMutable)
+            || b.attributes != 0
             || value == Permissions::ReadExecute
         {
             return Err(Fault::Permission);
         }
-        if self.blocks.len() + 2 > MAX_BLOCKS {
+        if b.permissions == value {
+            return Ok(());
+        }
+        self.room(b, start, size, 1)?;
+        self.replace(
+            b,
+            start,
+            size,
+            Some(Block {
+                permissions: value,
+                ..b
+            }),
+        );
+        self.coalesce();
+        Ok(())
+    }
+
+    fn within(&self, start: u64, size: u64) -> Result<Block> {
+        let end = Self::range(start, size)?;
+        let block = self.query(start);
+        if block.state == State::Unmapped || end > block.end() {
+            return Err(Fault::Permission);
+        }
+        Ok(block)
+    }
+
+    // Check metadata capacity before changing either side of a loan.
+    fn room(&self, b: Block, start: u64, size: u64, inserted: usize) -> Result<()> {
+        let remaining = usize::from(start > b.start) + usize::from(start + size < b.end());
+        if self.blocks.len() - 1 + remaining + inserted > MAX_BLOCKS {
             return Err(Fault::Capacity);
         }
+        Ok(())
+    }
+
+    fn replace(&mut self, b: Block, start: u64, size: u64, replacement: Option<Block>) {
+        let end = start + size;
         self.blocks.remove(&b.start);
         if b.start < start {
             self.blocks.insert(
@@ -291,34 +344,153 @@ impl AddressSpace {
                 },
             );
         }
-        self.blocks.insert(
-            start,
-            Block {
-                start,
-                size,
-                permissions: value,
-                ..b
-            },
-        );
+        if let Some(v) = replacement {
+            self.blocks.insert(start, Block { start, size, ..v });
+        }
         if end < b.end() {
             self.blocks.insert(
                 end,
                 Block {
                     start: end,
                     size: b.end() - end,
+                    return_to: b.return_to.map(|a| a + (end - b.start)),
                     ..b
                 },
             );
         }
+    }
+
+    /// KPageTableBase.SetMemoryAttribute. Cacheability is recorded for
+    /// queries. This CPU has a single coherent, serialized view of data.
+    pub(super) fn set_attributes(
+        &mut self,
+        start: u64,
+        size: u64,
+        mask: u8,
+        value: u8,
+    ) -> Result<()> {
+        let b = self.within(start, size)?;
+        if mask & !(UNCACHED | PERMISSION_LOCKED) != 0
+            || value & !mask != 0
+            || (mask ^ value) & PERMISSION_LOCKED != 0
+            || b.attributes & BORROWED != 0
+            || (mask & UNCACHED != 0 && !matches!(b.state, State::Heap | State::CodeMutable))
+            || (mask & PERMISSION_LOCKED != 0 && b.state != State::CodeMutable)
+        {
+            return Err(Fault::Permission);
+        }
+        let attributes = (b.attributes & !mask) | value;
+        if attributes == b.attributes {
+            return Ok(());
+        }
+        self.room(b, start, size, 1)?;
+        self.replace(b, start, size, Some(Block { attributes, ..b }));
         self.coalesce();
         Ok(())
     }
+
+    // There is one accessible owner at a time. Move the backing boxes,
+    // retaining zero-fill for any untouched pages, with no second copy.
+    fn relocate(&mut self, src: u64, dst: u64, size: u64) {
+        let end = src + size;
+        let keys: Vec<_> = if size / PAGE <= self.pages.len() as u64 {
+            (src..end)
+                .step_by(PAGE as usize)
+                .filter(|k| self.pages.contains_key(k))
+                .collect()
+        } else {
+            self.pages
+                .keys()
+                .copied()
+                .filter(|k| (src..end).contains(k))
+                .collect()
+        };
+        for key in keys {
+            let page = self.pages.remove(&key).expect("selected existing page");
+            let existing = self.pages.insert(dst + (key - src), page);
+            debug_assert!(existing.is_none());
+        }
+    }
+
+    /// SVC MapMemory borrows a writable source for a new thread's stack.
+    pub(super) fn lend(&mut self, dst: u64, src: u64, size: u64) -> Result<()> {
+        let source = self.within(src, size)?;
+        let end = Self::range(dst, size)?;
+        let target = self.query(dst);
+        if !matches!(source.state, State::Heap | State::CodeMutable)
+            || source.permissions != Permissions::ReadWrite
+            || source.attributes != 0
+            || target.state != State::Unmapped
+            || end > target.end()
+        {
+            return Err(Fault::Permission);
+        }
+        self.room(source, src, size, 2)?;
+        self.replace(
+            source,
+            src,
+            size,
+            Some(Block {
+                attributes: BORROWED,
+                permissions: Permissions::None,
+                ..source
+            }),
+        );
+        self.blocks.insert(
+            dst,
+            Block {
+                start: dst,
+                size,
+                state: State::Stack,
+                permissions: Permissions::ReadWrite,
+                attributes: 0,
+                return_to: Some(src),
+            },
+        );
+        self.relocate(src, dst, size);
+        self.coalesce();
+        Ok(())
+    }
+
+    /// The stack may be returned a page at a time, but it can only go
+    /// back to the exact range that was lent. Never unmap the main stack.
+    pub(super) fn give_back(&mut self, dst: u64, src: u64, size: u64) -> Result<()> {
+        let source = self.within(src, size)?;
+        let target = self.within(dst, size)?;
+        let delta = dst - target.start;
+        if source.permissions != Permissions::None
+            || source.attributes != BORROWED
+            || target.state != State::Stack
+            || target.attributes != 0
+            || target.return_to.map(|a| a + delta) != Some(src)
+        {
+            return Err(Fault::Permission);
+        }
+        let extra = usize::from(target.start < dst) + usize::from(target.end() > dst + size);
+        self.room(source, src, size, extra)?;
+        self.replace(target, dst, size, None);
+        self.replace(
+            source,
+            src,
+            size,
+            Some(Block {
+                attributes: 0,
+                permissions: Permissions::ReadWrite,
+                ..source
+            }),
+        );
+        self.relocate(dst, src, size);
+        self.coalesce();
+        Ok(())
+    }
+
     fn coalesce(&mut self) {
         let mut merged = BTreeMap::<u64, Block>::new();
         for b in self.blocks.values() {
             if let Some(mut prev) = merged.last_entry() {
                 let prev = prev.get_mut();
-                if b.state == State::Heap
+                if matches!(b.state, State::Heap | State::CodeMutable)
+                    && prev.attributes == b.attributes
                     && prev.end() == b.start
                     && prev.state == b.state
                     && prev.permissions == b.permissions
@@ -520,6 +692,100 @@ impl Memory for AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_stack_can_be_returned_in_sections_without_copying_untouched_pages() {
+        let mut m = AddressSpace::new();
+        let heap = PAGE;
+        let stack = super::super::STACK_REGION;
+        let src = heap + PAGE;
+        m.resize_heap(heap, 0, 6 * PAGE).unwrap();
+        m.write(src, &[9]).unwrap();
+        m.write(src + PAGE * 2 + 5, &[6]).unwrap();
+        let before = m.allocated();
+        let box_before = m.pages[&src].as_ptr();
+        m.lend(stack, src, 3 * PAGE).unwrap();
+        assert_eq!(m.allocated(), before);
+        assert_eq!(m.pages[&stack].as_ptr(), box_before);
+        assert_eq!(m.bytes::<1>(src), Err(Fault::Permission));
+        assert_eq!(m.query(src).info()[20], BORROWED);
+        assert_eq!(m.bytes::<1>(stack).unwrap(), [9]);
+        assert_eq!(m.bytes::<1>(stack + PAGE).unwrap(), [0]);
+        assert!(m.protect(src, 3 * PAGE, Permissions::ReadWrite).is_err());
+        assert!(m.set_attributes(src, PAGE, UNCACHED, UNCACHED).is_err());
+        assert!(m.unmap(stack, 3 * PAGE, State::Stack).is_err());
+        assert!(m.resize_heap(heap, 6 * PAGE, 2 * PAGE).is_err());
+        m.write(stack + PAGE, &[22]).unwrap();
+        assert!(m.give_back(stack + PAGE, src, PAGE).is_err());
+        assert!(m.give_back(stack, src, 4 * PAGE).is_err());
+        m.give_back(stack + PAGE, src + PAGE, PAGE).unwrap();
+        assert_eq!(m.bytes::<1>(src + PAGE).unwrap(), [22]);
+        assert!(m.bytes::<1>(stack + PAGE).is_err());
+        m.give_back(stack + 2 * PAGE, src + 2 * PAGE, PAGE).unwrap();
+        m.give_back(stack, src, PAGE).unwrap();
+        assert_eq!(m.bytes::<1>(src + 2 * PAGE + 5).unwrap(), [6]);
+        assert_eq!(m.query(heap).size, 6 * PAGE);
+        assert_eq!(m.query(src).attributes, 0);
+        assert_eq!(m.allocated(), before + PAGE);
+        m.resize_heap(heap, 6 * PAGE, 0).unwrap();
+        assert_eq!(m.allocated(), 0);
+    }
+
+    #[test]
+    fn attributes_split_heap_blocks_and_do_not_spread_to_new_allocations() {
+        let mut m = AddressSpace::new();
+        m.resize_heap(PAGE, 0, PAGE * 2).unwrap();
+        let src = 2 * PAGE;
+        m.set_attributes(src, PAGE, UNCACHED, UNCACHED).unwrap();
+        assert_eq!(m.query(src).info()[20..24], [8, 0, 0, 0]);
+        assert!(m.lend(5 * PAGE, src, PAGE).is_err());
+        assert!(m.protect(src, PAGE, Permissions::Read).is_err());
+        assert!(
+            m.set_attributes(src, PAGE, PERMISSION_LOCKED, PERMISSION_LOCKED)
+                .is_err()
+        );
+        m.resize_heap(PAGE, 2 * PAGE, 3 * PAGE).unwrap();
+        assert_eq!(m.query(3 * PAGE).attributes, 0);
+        m.set_attributes(src, PAGE, UNCACHED, 0).unwrap();
+        assert_eq!(m.query(src).size, 3 * PAGE);
+        m.map(
+            6 * PAGE,
+            2 * PAGE,
+            State::CodeMutable,
+            Permissions::ReadWrite,
+        )
+        .unwrap();
+        m.set_attributes(6 * PAGE, PAGE, PERMISSION_LOCKED, PERMISSION_LOCKED)
+            .unwrap();
+        assert!(m.protect(6 * PAGE, PAGE, Permissions::Read).is_err());
+        assert!(
+            m.set_attributes(6 * PAGE, PAGE, PERMISSION_LOCKED, 0)
+                .is_err()
+        );
+        assert_eq!(m.query(6 * PAGE).attributes, PERMISSION_LOCKED);
+        m.protect(7 * PAGE, PAGE, Permissions::Read).unwrap();
+    }
+
+    #[test]
+    fn no_partial_loan_or_implicit_stack_when_a_range_is_invalid() {
+        let mut m = AddressSpace::new();
+        m.map(PAGE, 2 * PAGE, State::CodeMutable, Permissions::ReadWrite)
+            .unwrap();
+        m.map(6 * PAGE, PAGE, State::Stack, Permissions::ReadWrite)
+            .unwrap();
+        m.write(PAGE, &[81]).unwrap();
+        assert!(m.lend(5 * PAGE, PAGE, 2 * PAGE).is_err());
+        assert!(m.lend(5 * PAGE, PAGE, 3 * PAGE).is_err());
+        assert!(m.lend(6 * PAGE, PAGE, PAGE).is_err());
+        assert!(m.lend(4 * PAGE + 1, PAGE, PAGE).is_err());
+        assert!(m.lend(LIMIT - PAGE, PAGE, 2 * PAGE).is_err());
+        assert_eq!(m.bytes::<1>(PAGE).unwrap(), [81]);
+        m.lend(5 * PAGE, PAGE, PAGE).unwrap();
+        assert!(m.give_back(6 * PAGE, PAGE, PAGE).is_err());
+        m.give_back(5 * PAGE, PAGE, PAGE).unwrap();
+        assert_eq!(m.query(PAGE).state, State::CodeMutable);
+        assert_eq!(m.bytes::<1>(PAGE).unwrap(), [81]);
+    }
+
     #[test]
     fn a_repeated_loop_needs_only_one_static_lookup_per_line() {
         let mut space = AddressSpace::new();

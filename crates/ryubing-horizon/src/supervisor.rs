@@ -1,9 +1,10 @@
 //! AArch64 SVC register conventions from Syscall.cs and ISyscallApi.
 //! Only a bounded subset is implemented. Unsupported calls stop the process.
 use crate::{
-    COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, Object, Process, Result, STACK_TOP, Thread,
+    ALIAS_REGION, ALIAS_REGION_SIZE, COUNTER_HZ, Error, HEAP, HEAP_SIZE, Life, Object, Process,
+    Result, STACK_REGION, STACK_REGION_SIZE, STACK_TOP, Thread,
     handles::{CURRENT_PROCESS, CURRENT_THREAD},
-    memory::{LIMIT, Permissions, State},
+    memory::{Fault, LIMIT, PAGE, PERMISSION_LOCKED, Permissions, State, UNCACHED},
     service::Service,
 };
 use ryubing_cpu::Memory;
@@ -15,6 +16,9 @@ const fn kernel(description: u64) -> u64 {
 const INVALID_SIZE: u64 = kernel(101);
 const INVALID_ADDRESS: u64 = kernel(102);
 const OUT_OF_MEMORY: u64 = kernel(104);
+const OUT_OF_RESOURCE: u64 = kernel(103);
+const INVALID_MEM_RANGE: u64 = kernel(110);
+const INVALID_COMBINATION: u64 = kernel(116);
 const TABLE_FULL: u64 = kernel(105);
 const INVALID_MEMORY: u64 = kernel(106);
 const PERMISSION: u64 = kernel(108);
@@ -24,6 +28,14 @@ const CANCELLED: u64 = kernel(118);
 const INVALID_ENUM: u64 = kernel(120);
 const NOT_FOUND: u64 = kernel(121);
 const INVALID_STATE: u64 = kernel(125);
+
+fn memory_result(result: std::result::Result<(), Fault>) -> u64 {
+    match result {
+        Ok(()) => 0,
+        Err(Fault::Capacity) => OUT_OF_RESOURCE,
+        Err(_) => INVALID_MEMORY,
+    }
+}
 
 fn thread_index(this: &Process, current: usize, h: u32) -> Option<usize> {
     if h == CURRENT_THREAD {
@@ -168,7 +180,6 @@ impl Process {
         self.services.audio_pins(start,size) || self.objects.values().any(|obj|matches!(obj,Object::Transfer{start:a,size:n} if *a<end && start<a.saturating_add(*n)))
     }
     fn transfer(&mut self, start: u64, size: u64, permission: u64) -> (u64, u64) {
-        use crate::memory::PAGE;
         if !start.is_multiple_of(PAGE) {
             return (INVALID_ADDRESS, 0);
         }
@@ -201,6 +212,75 @@ impl Process {
         }
         (0, id as u64)
     }
+    fn change_pages(&mut self, address: u64, size: u64, setting: u64, value: Option<u64>) -> u64 {
+        if !address.is_multiple_of(PAGE) {
+            return INVALID_ADDRESS;
+        }
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return INVALID_SIZE;
+        }
+        if address.checked_add(size).is_none_or(|end| end > LIMIT) {
+            return INVALID_MEMORY;
+        }
+        if let Some(value) = value {
+            let mask = setting as u8;
+            let attr = value as u8;
+            if mask & !(UNCACHED | PERMISSION_LOCKED) != 0
+                || attr & !mask != 0
+                || (mask ^ attr) & PERMISSION_LOCKED != 0
+            {
+                return INVALID_COMBINATION;
+            }
+            if self.overlaps_transfer(address, size) {
+                return INVALID_MEMORY;
+            }
+            memory_result(self.memory.set_attributes(address, size, mask, attr))
+        } else {
+            let permission = match setting {
+                0 => Permissions::None,
+                1 => Permissions::Read,
+                3 => Permissions::ReadWrite,
+                _ => return PERMISSION,
+            };
+            if self.overlaps_transfer(address, size)
+                || (permission != Permissions::ReadWrite && self.services.video.pins(address, size))
+            {
+                return INVALID_MEMORY;
+            }
+            memory_result(self.memory.protect(address, size, permission))
+        }
+    }
+
+    fn stack_pages(&mut self, dst: u64, src: u64, size: u64, restore: bool) -> u64 {
+        if !(dst | src).is_multiple_of(PAGE) {
+            return INVALID_ADDRESS;
+        }
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return INVALID_SIZE;
+        }
+        let Some(end) = dst.checked_add(size) else {
+            return INVALID_MEMORY;
+        };
+        if src.checked_add(size).is_none_or(|n| n > LIMIT) {
+            return INVALID_MEMORY;
+        }
+        if dst < STACK_REGION || end > STACK_TOP {
+            return INVALID_MEM_RANGE;
+        }
+        if self.overlaps_transfer(src, size)
+            || self.services.video.pins(src, size)
+            || self.overlaps_transfer(dst, size)
+            || self.services.video.pins(dst, size)
+        {
+            return INVALID_MEMORY;
+        }
+        if restore {
+            memory_result(self.memory.give_back(dst, src, size))
+        } else {
+            memory_result(self.memory.lend(dst, src, size))
+        }
+    }
+
     pub(super) fn supervise(&mut self, i: usize, svc: u16) -> Result<()> {
         let x = self.threads[i].cpu.x;
         let mut value = 0;
@@ -224,26 +304,9 @@ impl Process {
                     0
                 }
             }
-            2 => {
-                let perm = match x[2] {
-                    0 => Some(Permissions::None),
-                    1 => Some(Permissions::Read),
-                    3 => Some(Permissions::ReadWrite),
-                    _ => None,
-                };
-                if let Some(p) = perm {
-                    if !self.overlaps_transfer(x[0], x[1])
-                        && (p == Permissions::ReadWrite || !self.services.video.pins(x[0], x[1]))
-                        && self.memory.protect(x[0], x[1], p).is_ok()
-                    {
-                        0
-                    } else {
-                        INVALID_MEMORY
-                    }
-                } else {
-                    PERMISSION
-                }
-            }
+            2 => self.change_pages(x[0], x[1], x[2], None),
+            3 => self.change_pages(x[0], x[1], x[2], Some(x[3])),
+            4 | 5 => self.stack_pages(x[0], x[1], x[2], svc == 5),
             6 => {
                 let block = self.memory.query(x[2]);
                 if self.memory.write(x[0], &block.info()).is_err() {
@@ -482,6 +545,8 @@ impl Process {
                 let info = match x[1] as u32 {
                     0 => Some(0xf),
                     1 => Some(0xffff_ffff_ffff_ffff),
+                    2 => Some(ALIAS_REGION),
+                    3 => Some(ALIAS_REGION_SIZE),
                     4 => Some(HEAP),
                     5 => Some(HEAP_SIZE),
                     6 => Some(512 * 1024 * 1024),
@@ -489,8 +554,8 @@ impl Process {
                     8 => Some(0),
                     12 => Some(0x800_0000),
                     13 => Some(LIMIT - 0x800_0000),
-                    14 => Some(STACK_TOP - self.stack_size),
-                    15 => Some(self.stack_size),
+                    14 => Some(STACK_REGION),
+                    15 => Some(STACK_REGION_SIZE),
                     18 => Some(self.title_id),
                     23 => Some(1),
                     24 => Some(self.available_threads() as u64),
