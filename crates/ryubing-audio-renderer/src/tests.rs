@@ -322,3 +322,138 @@ fn a_stopped_voice_can_be_primed_and_a_later_stop_resets_its_position() {
     assert_eq!(u64_at(&ack, f.status), 0);
     assert_eq!(u32_at(&ack, f.status + 8), 1);
 }
+
+// Eight predictor pairs, two starting histories and 480 encoded samples.
+// Each frame contains one predictor/scale byte and fourteen signed nibbles.
+fn adpcm() -> (Frame, Ram) {
+    let mut f = Frame::new(1);
+    let mut ram = Ram::tone(0);
+    f.bytes[f.voice + 11] = 6;
+    for (off, n) in [
+        (0x48, 0x1400),
+        (0x50, 32),
+        (0x68, 275),
+        (0x80, 0x1500),
+        (0x88, 6),
+    ] {
+        word(&mut f.bytes, f.voice + off, n);
+    }
+    // Predictor zero, scale 9. Signed nibbles 4 and -2.
+    for block in ram.data[..275].chunks_mut(8) {
+        block[0] = 9;
+        block[1..].fill(0x4e);
+    }
+    (f, ram)
+}
+
+#[test]
+fn gc_adpcm_plays_from_a_snapshot_and_consumes_the_partial_last_frame() {
+    let mut engine = Engine::new(config(1)).unwrap();
+    let (mut f, mut mem) = adpcm();
+    engine.update(&f.bytes, 4096, &mut mem).unwrap();
+    assert_eq!(mem.reads, 3);
+    f.sent();
+    mem.data.fill(255);
+    engine.render().unwrap();
+    let middle = engine.update(&f.bytes, 4096, &mut mem).unwrap();
+    assert_eq!(u64_at(&middle, f.status), 240);
+    assert_eq!(u32_at(&middle, f.status + 8), 0);
+    let last = engine.render().unwrap();
+    for pair in last.as_chunks::<4>().0 {
+        assert_eq!(*pair, [2048, 1024, -1024, -512]);
+    }
+    let end = engine.update(&f.bytes, 4096, &mut mem).unwrap();
+    assert_eq!(u64_at(&end, f.status), 480);
+    assert_eq!(u32_at(&end, f.status + 8), 1);
+    assert_eq!(mem.reads, 3);
+    assert_eq!(engine.render().unwrap(), [0; SAMPLES]);
+}
+
+#[test]
+fn a_mid_frame_loop_reloads_its_initial_prediction_and_history() {
+    let mut engine = Engine::new(config(1)).unwrap();
+    let (mut f, mut mem) = adpcm();
+    // 3 samples per pass starting at the low nibble. The first header
+    // belongs to data preceding the requested start and is not referenced.
+    word(&mut f.bytes, f.voice + 0x70, 1);
+    word(&mut f.bytes, f.voice + 0x74, 4);
+    f.bytes[f.voice + 0x78] = 1;
+    mem.data[..3].copy_from_slice(&[0xf0, 0x01, 0x21]);
+    mem.data[0x400..0x402].copy_from_slice(&2048i16.to_le_bytes());
+    mem.data[0x500..0x506].copy_from_slice(&[1, 0, 100, 0, 0, 0]);
+    engine.update(&f.bytes, 4096, &mut mem).unwrap();
+    mem.data.fill(0);
+    engine.render().unwrap();
+    let block = engine.render().unwrap();
+    for triple in block.as_chunks::<6>().0 {
+        assert_eq!(*triple, [102, 51, 106, 53, 108, 54]);
+    }
+}
+
+#[test]
+fn invalid_adpcm_tables_and_bad_last_frames_are_rejected_before_playback() {
+    let mut engine = Engine::new(config(1)).unwrap();
+    for (off, value) in [
+        (0x48, 0x2000),
+        (0x50, 30),
+        (0x50, 0),
+        (0x68, 274),
+        (0x80, 0x1ffd),
+        (0x88, 5),
+    ] {
+        let (mut f, mut mem) = adpcm();
+        word(&mut f.bytes, f.voice + off, value);
+        assert!(
+            engine.update(&f.bytes, 4096, &mut mem).is_err(),
+            "offset {off:x}"
+        );
+        assert_eq!(mem.reads, 0);
+        assert!(engine.pools.iter().all(Option::is_none));
+    }
+    for offset in [272, 0x500] {
+        let (f, mut mem) = adpcm();
+        mem.data[offset] = 0x80;
+        assert_eq!(engine.update(&f.bytes, 4096, &mut mem), Err(Error::Update));
+        assert_eq!(engine.render().unwrap(), [0; SAMPLES]);
+    }
+    let (f, mut mem) = adpcm();
+    engine.update(&f.bytes, 4096, &mut mem).unwrap();
+    assert!(engine.render().unwrap().iter().any(|&s| s != 0));
+}
+
+#[test]
+fn side_data_cannot_be_detached_until_the_last_adpcm_sample_is_consumed() {
+    struct ExtraPool(Ram);
+    impl Memory for ExtraPool {
+        fn readable(&self, r: GuestRange) -> bool {
+            self.0.readable(r)
+                || GuestRange {
+                    address: 0x3000,
+                    size: 0x1000,
+                }
+                .contains(r)
+        }
+        fn read(&mut self, a: u64, dst: &mut [u8]) -> bool {
+            self.0.read(if a >= 0x3000 { a - 0x2000 } else { a }, dst)
+        }
+    }
+    for offset in [0x48, 0x80] {
+        let mut engine = Engine::new(config(1)).unwrap();
+        let (mut f, mem) = adpcm();
+        let mut mem = ExtraPool(mem);
+        let at = f.voice + offset;
+        let target = 0x2000 + u32_at(&f.bytes, at);
+        word(&mut f.bytes, at, target);
+        word(&mut f.bytes, 0x70, 0x3000);
+        word(&mut f.bytes, 0x78, 0x1000);
+        word(&mut f.bytes, 0x80, 4);
+        engine.update(&f.bytes, 4096, &mut mem).unwrap();
+        f.sent();
+        word(&mut f.bytes, 0x80, 2);
+        assert_eq!(engine.update(&f.bytes, 4096, &mut mem), Err(Error::Memory));
+        engine.render().unwrap();
+        engine.render().unwrap();
+        let ack = engine.update(&f.bytes, 4096, &mut mem).unwrap();
+        assert_eq!(u32_at(&ack, 0x50), 3);
+    }
+}

@@ -2,7 +2,7 @@
 
 //! Checked little-endian RequestUpdate packet codec.
 //!
-//! Supports automatic 48 kHz sessions, one final mix, PCM voices,
+//! Supports automatic 48 kHz sessions, one final mix, PCM and mono GC-ADPCM voices,
 //! device sinks, no effects, splitters or performance histories.
 //! The caller owns guest memory, persistent state and rendering.
 //!
@@ -226,13 +226,21 @@ pub enum PlayState {
 pub enum SampleFormat {
     PcmInt16,
     PcmFloat,
+    Adpcm,
 }
 
 impl SampleFormat {
-    pub const fn bytes_per_sample(self) -> u64 {
+    /// Bytes through the end of a single channel, allowing a partial
+    /// 14-sample GC-ADPCM frame. Wave positions are in samples.
+    pub fn channel_bytes(self, samples: u32) -> u64 {
+        let samples = u64::from(samples);
         match self {
-            Self::PcmInt16 => 2,
-            Self::PcmFloat => 4,
+            Self::PcmInt16 => samples * 2,
+            Self::PcmFloat => samples * 4,
+            Self::Adpcm => {
+                let tail = samples % 14;
+                samples / 14 * 8 + u64::from(tail != 0) + tail.div_ceil(2)
+            }
         }
     }
 }
@@ -256,6 +264,7 @@ pub struct DecodingBehaviour {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaveBuffer {
     pub data: GuestRange,
+    pub context: Option<GuestRange>,
     pub start_sample: u32,
     pub end_sample: u32,
     pub looping: bool,
@@ -268,17 +277,13 @@ pub struct WaveBuffer {
 
 impl WaveBuffer {
     pub fn effective_loop_range(self) -> (u32, u32) {
-        let first = if self.loop_first_sample == 0 {
-            self.start_sample
+        // DataSourceHelper only replaces the original span when both
+        // alternate endpoints are supplied.
+        if self.loop_first_sample == 0 || self.loop_last_sample == 0 {
+            (self.start_sample, self.end_sample)
         } else {
-            self.loop_first_sample
-        };
-        let last = if self.loop_last_sample == 0 {
-            self.end_sample
-        } else {
-            self.loop_last_sample
-        };
-        (first, last)
+            (self.loop_first_sample, self.loop_last_sample)
+        }
     }
 }
 
@@ -289,6 +294,7 @@ pub struct Voice {
     pub is_new: bool,
     pub play_state: PlayState,
     pub format: SampleFormat,
+    pub coefficients: Option<GuestRange>,
     pub sample_rate: u32,
     pub priority: u32,
     pub sorting_order: u32,
@@ -576,19 +582,28 @@ fn parse_wave(r: Reader<'_>, rev: u8, format: SampleFormat) -> Res<WaveBuffer> {
 
     // ContextAddress and ContextSize at 0x20 and 0x28 are ADPCM-only.
     // VoiceState.UpdateWaveBuffer ignores them for PCM.
+    let context = if format == SampleFormat::Adpcm && rev >= 2 {
+        let range = checked_range(r.u64(0x20)?, r.u64(0x28)?, "ADPCM history")?;
+        if range.size != 0 && !(6..=u64::from(u32::MAX)).contains(&range.size) {
+            return Err(Error::InvalidField("ADPCM history length"));
+        }
+        (range.size != 0).then_some(range)
+    } else {
+        None
+    };
     let (loop_count, loop_first_sample, loop_last_sample) = if rev >= 8 {
         (r.i32(0x1c)?, r.u32(0x30)?, r.u32(0x34)?)
     } else {
         (-1, 0, 0)
     };
 
-    let max_sample = data.size / format.bytes_per_sample();
-    if start_sample > end_sample || u64::from(end_sample) > max_sample {
+    if start_sample > end_sample || format.channel_bytes(end_sample) > data.size {
         return Err(Error::InvalidField("wave sample range"));
     }
 
     let wave = WaveBuffer {
         data,
+        context,
         start_sample,
         end_sample,
         looping,
@@ -601,7 +616,7 @@ fn parse_wave(r: Reader<'_>, rev: u8, format: SampleFormat) -> Res<WaveBuffer> {
 
     if looping {
         let (first, last) = wave.effective_loop_range();
-        if loop_count < -1 || first >= last || u64::from(last) > max_sample {
+        if loop_count < -1 || first >= last || format.channel_bytes(last) > data.size {
             return Err(Error::InvalidField("wave loop range or count"));
         }
     }
@@ -625,7 +640,7 @@ fn parse_voice(r: Reader<'_>, rev: u8, resources: &[ChannelResource]) -> Res<Opt
         2 => SampleFormat::PcmInt16,
         5 if rev >= 8 => SampleFormat::PcmFloat,
         5 => return Err(Error::Unsupported("PCM float before REV8")),
-        6 => return Err(Error::Unsupported("ADPCM")),
+        6 => SampleFormat::Adpcm,
         _ => return Err(Error::Unsupported("sample format")),
     };
 
@@ -662,11 +677,26 @@ fn parse_voice(r: Reader<'_>, rev: u8, resources: &[ChannelResource]) -> Res<Opt
         return Err(Error::InvalidField("wave count or index"));
     }
 
-    // Unlike PCM wave contexts, UpdateParameters can attempt to map
-    // nonzero DataSourceState even when a PCM format was selected.
-    if r.u64(0x48)? != 0 || r.u64(0x50)? != 0 {
-        return Err(Error::Unsupported("voice data source state"));
-    }
+    let coefficients = if format == SampleFormat::Adpcm {
+        if channel_count != 1 {
+            return Err(Error::Unsupported("ADPCM needs one channel per voice"));
+        }
+        let range = checked_range(r.u64(0x48)?, r.u64(0x50)?, "ADPCM coefficients")?;
+        // Eight predictor pairs are standard. Accept padded tables, but
+        // never read more than sixteen pairs indexed by a four-bit field.
+        if range.size == 0 && wave_count == 0 {
+            None
+        } else if (32..=u64::from(u32::MAX)).contains(&range.size) && range.size.is_multiple_of(4) {
+            Some(range)
+        } else {
+            return Err(Error::InvalidField("ADPCM coefficient length"));
+        }
+    } else {
+        if r.u64(0x48)? != 0 || r.u64(0x50)? != 0 {
+            return Err(Error::Unsupported("voice data source state"));
+        }
+        None
+    };
 
     let mix_id = match r.i32(0x58)? {
         0 => Some(0),
@@ -732,6 +762,7 @@ fn parse_voice(r: Reader<'_>, rev: u8, resources: &[ChannelResource]) -> Res<Opt
         is_new,
         play_state,
         format,
+        coefficients,
         sample_rate,
         priority,
         sorting_order: r.u32(0x14)?,
@@ -1367,6 +1398,57 @@ mod tests {
         }; 4];
         p[0].transition = PoolTransition::Attached;
         p
+    }
+
+    #[test]
+    fn adpcm_frame_sizes_and_revision_gated_contexts() {
+        let bytes = SampleFormat::Adpcm;
+        for (n, len) in [
+            (0, 0),
+            (1, 2),
+            (2, 2),
+            (3, 3),
+            (13, 8),
+            (14, 8),
+            (15, 10),
+            (28, 16),
+            (480, 275),
+        ] {
+            assert_eq!(bytes.channel_bytes(n), len);
+        }
+        for rev in [1, 2, 8] {
+            let mut b = packet(rev);
+            b[0x14b] = 6;
+            w64(&mut b, 0x188, 0x2000);
+            w64(&mut b, 0x190, 32);
+            w64(&mut b, 0x1c0, 0x3100);
+            w64(&mut b, 0x1c8, 6);
+            let decoded = parse(&b, limits(rev)).unwrap();
+            let v = decoded.voices[0].as_ref().unwrap();
+            assert_eq!(
+                v.coefficients,
+                Some(GuestRange {
+                    address: 0x2000,
+                    size: 32
+                })
+            );
+            assert_eq!(v.waves[0].context.is_some(), rev >= 2);
+        }
+    }
+
+    #[test]
+    fn one_loop_endpoint_never_creates_a_mixed_range() {
+        let mut b = packet(8);
+        b[0x1b8] = 1;
+        for (start, end) in [(12, 0), (0, 15)] {
+            w32(&mut b, 0x1d0, start);
+            w32(&mut b, 0x1d4, end);
+            let u = parse(&b, limits(8)).unwrap();
+            assert_eq!(
+                u.voices[0].as_ref().unwrap().waves[0].effective_loop_range(),
+                (2, 32)
+            );
+        }
     }
 
     #[test]

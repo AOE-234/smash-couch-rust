@@ -53,6 +53,12 @@ impl From<dsp::Error> for Error {
 enum Samples {
     Pcm(Rc<[i16]>),
     Float(Rc<[f32]>),
+    Adpcm {
+        bytes: Rc<[u8]>,
+        coefficients: Rc<[i16]>,
+        table: GuestRange,
+        context: Option<dsp::Context>,
+    },
 }
 
 #[derive(Clone)]
@@ -63,33 +69,98 @@ struct Clip {
 }
 
 impl Clip {
+    fn pinned_by(&self, pool: GuestRange) -> bool {
+        pool.contains(self.wire.data)
+            || self.wire.context.is_some_and(|r| pool.contains(r))
+            || matches!(self.samples, Samples::Adpcm {table,..} if pool.contains(table))
+    }
+    fn adpcm(
+        memory: &mut impl Memory,
+        raw: Vec<u8>,
+        w: packet::WaveBuffer,
+        table: GuestRange,
+    ) -> Result<Samples> {
+        let mut packed = [0u8; 64];
+        let used = table.size.min(packed.len() as u64) as usize;
+        if !memory.read(table.address, &mut packed[..used]) {
+            return Err(Error::Memory);
+        }
+        let coefficients: Rc<[i16]> = packed[..used]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
+            .collect();
+        let context = if let Some(r) = w.context {
+            let mut history = [0u8; 6];
+            if !memory.read(r.address, &mut history) {
+                return Err(Error::Memory);
+            }
+            Some(dsp::Context {
+                pred_scale: history[0],
+                history0: i16::from_le_bytes([history[2], history[3]]),
+                history1: i16::from_le_bytes([history[4], history[5]]),
+            })
+        } else {
+            None
+        };
+        // Reject a missing coefficient pair when accepting the wave, so a
+        // malformed last frame cannot interrupt sound midway through playback.
+        let valid = |scale: u8| usize::from(scale >> 4) < coefficients.len() / 2;
+        if context.is_some_and(|c| !valid(c.pred_scale)) {
+            return Err(Error::Update);
+        }
+        for (start, end) in [
+            (w.start_sample, w.end_sample),
+            if w.looping {
+                w.effective_loop_range()
+            } else {
+                (0, 0)
+            },
+        ] {
+            let first = start.div_ceil(14) as usize * 8;
+            let limit = dsp::adpcm_size(end as usize)?;
+            if first < limit && raw[first..limit].iter().step_by(8).any(|&s| !valid(s)) {
+                return Err(Error::Update);
+            }
+        }
+        Ok(Samples::Adpcm {
+            bytes: raw.into(),
+            coefficients,
+            table,
+            context,
+        })
+    }
     fn read(
         memory: &mut impl Memory,
         slot: usize,
         w: packet::WaveBuffer,
         v: &packet::Voice,
     ) -> Result<Self> {
-        let frame_bytes = v.format.bytes_per_sample() * u64::from(v.channel_count);
-        if w.start_sample >= w.end_sample
-            || w.data.size == 0
-            || w.data.size > QUEUE_LIMIT
-            || u64::from(w.end_sample) * frame_bytes > w.data.size
-            || (w.looping && u64::from(w.effective_loop_range().1) * frame_bytes > w.data.size)
-        {
+        if w.start_sample >= w.end_sample || w.data.size == 0 || w.data.size > QUEUE_LIMIT {
             return Err(Error::Update);
         }
-        // Skip any trailing alignment bytes. No conversion may read padding
-        // or include data beyond a referenced sample in this snapshot.
+        // Skip alignment padding and include the entire alternate loop.
         let end = if w.looping {
             w.end_sample.max(w.effective_loop_range().1)
         } else {
             w.end_sample
         };
-        let mut raw = vec![0; (u64::from(end) * frame_bytes) as usize];
+        let bytes = v
+            .format
+            .channel_bytes(end)
+            .checked_mul(u64::from(v.channel_count))
+            .filter(|&n| n <= w.data.size)
+            .ok_or(Error::Update)?;
+        let mut raw = vec![0; bytes as usize];
         if !memory.read(w.data.address, &mut raw) {
             return Err(Error::Memory);
         }
         let samples = match v.format {
+            SampleFormat::Adpcm => {
+                Self::adpcm(memory, raw, w, v.coefficients.ok_or(Error::Update)?)?
+            }
             SampleFormat::PcmInt16 => Samples::Pcm(
                 raw.as_chunks::<2>()
                     .0
@@ -123,9 +194,22 @@ impl Clip {
         let source = match &self.samples {
             Samples::Pcm(a) => dsp::Source::Pcm16(a, channels),
             Samples::Float(a) => dsp::Source::Float(a, channels),
+            Samples::Adpcm {
+                bytes,
+                coefficients,
+                ..
+            } => dsp::Source::Adpcm {
+                bytes,
+                coefficients,
+            },
         };
         let w = self.wire;
         let mut wave = dsp::Wave::new(source, w.start_sample as usize..w.end_sample as usize);
+        if let Samples::Adpcm { context, .. } = &self.samples {
+            // DataSourceHelper loads this history at offset zero on both
+            // initial playback and wraparound. Otherwise history carries on.
+            wave.context = *context;
+        }
         wave.end_of_stream = w.end_of_stream;
         if w.looping {
             let (start, end) = w.effective_loop_range();
@@ -302,7 +386,7 @@ impl Engine {
                         .tracks
                         .iter()
                         .flatten()
-                        .any(|t| t.queue.iter().any(|clip| r.contains(clip.wire.data)))
+                        .any(|t| t.queue.iter().any(|clip| clip.pinned_by(r)))
                     {
                         return Err(Error::Memory);
                     }
@@ -416,15 +500,17 @@ impl Engine {
                 if total > QUEUE_LIMIT {
                     return Err(Error::Capacity);
                 }
-                if (!u.force_mapping
-                    && !self
-                        .pools
-                        .iter()
-                        .flatten()
-                        .any(|pool| pool.contains(w.data)))
-                    || !memory.readable(w.data)
+                for range in [Some(w.data), w.context, v.coefficients]
+                    .into_iter()
+                    .flatten()
                 {
-                    return Err(Error::Memory);
+                    if range.size > QUEUE_LIMIT
+                        || (!u.force_mapping
+                            && !self.pools.iter().flatten().any(|pool| pool.contains(range)))
+                        || !memory.readable(range)
+                    {
+                        return Err(Error::Memory);
+                    }
                 }
                 track.queue.push_back(Clip::read(memory, slot, w, v)?);
             }

@@ -576,6 +576,50 @@ mod tests {
         );
     }
     #[test]
+    fn an_adpcm_request_reaches_stereo_and_is_returned_once() {
+        let mut c = Client::new();
+        let transfer = c.transfer();
+        let r = c.open_ok(transfer);
+        c.tone(0);
+        c.mem.write(PAGE + 0x14b, &[6]).unwrap();
+        for (offset, value) in [
+            (0x188, SOUND + 1024),
+            (0x190, 32),
+            (0x1a8, 275),
+            (0x1c0, SOUND + 1152),
+            (0x1c8, 6),
+        ] {
+            c.mem.write(PAGE + offset, &value.to_le_bytes()).unwrap();
+        }
+        let mut data = [0x4e; 275];
+        for frame in data.chunks_mut(8) {
+            frame[0] = 9;
+        }
+        c.mem.write(SOUND, &data).unwrap();
+        assert_eq!(c.update(r, true, PAGE).unwrap().result, 0);
+        assert_eq!(c.call(r, command(5), 0).unwrap().result, 0);
+        // An accepted update owns the entire sound, including coefficients.
+        c.mem.write(SOUND, &[255; 1200]).unwrap();
+        for n in [1, 2] {
+            assert!(c.s.render_audio(STEP * n).unwrap());
+            let mut samples = [0; 480];
+            assert_eq!(c.s.renderer.mix(&mut samples), 240);
+            if n == 2 {
+                for pair in samples.as_chunks::<4>().0 {
+                    assert_eq!(*pair, [2048, 512, -1024, -256]);
+                }
+            }
+        }
+        c.mem.write(PAGE + 0x148, &[0]).unwrap();
+        c.mem.write(PAGE + 0x1ba, &[1]).unwrap();
+        c.mem.write(PAGE + 96, &5_u32.to_le_bytes()).unwrap();
+        assert_eq!(c.update(r, false, PAGE).unwrap().result, 0);
+        let base = PAGE * 2 + 128;
+        assert_eq!(c.mem.bytes::<8>(base).unwrap(), 480u64.to_le_bytes());
+        assert_eq!(c.mem.bytes::<4>(base + 8).unwrap(), 1u32.to_le_bytes());
+    }
+
+    #[test]
     fn guest_sleep_does_not_suspend_the_audio_clock_or_replay_after_stop() {
         let mut c = Client::new();
         let transfer = c.transfer();
