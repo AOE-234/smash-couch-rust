@@ -213,6 +213,16 @@ impl Raster {
         {
             return Err(Error::Extent);
         }
+        let vs = job.words(render::Stage::Vertex);
+        let fs = job.words(render::Stage::Fragment);
+        if [vs, fs]
+            .iter()
+            .any(|words| words.len() > render::MAX_STAGE_WORDS)
+            || vs.len() != job.program().constants(render::Stage::Vertex).len()
+            || fs.len() != job.program().constants(render::Stage::Fragment).len()
+        {
+            return Err(Error::Shader);
+        }
         let state = self.prepared(job)?;
         let device = self.device.as_ref().ok_or(Error::Device)?;
         let fmt = format(job);
@@ -310,6 +320,25 @@ impl Raster {
                 std::mem::size_of_val(&transform),
                 1,
             );
+        }
+        // SAFETY: The translator reserves index 2 independently in each
+        // stage, separate from the vertex stream and viewport. Metal copies
+        // these initialized, nonempty slices (at most 3840 bytes) inline.
+        unsafe {
+            if let Some(first) = vs.first() {
+                encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(first).cast(),
+                    std::mem::size_of_val(vs),
+                    2,
+                );
+            }
+            if let Some(first) = fs.first() {
+                encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(first).cast(),
+                    std::mem::size_of_val(fs),
+                    2,
+                );
+            }
         }
         encoder.setScissorRect(MTLScissorRect {
             x,

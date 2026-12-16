@@ -27,6 +27,8 @@
 //! Attribute offsets are byte offsets. Each lane occupies four bytes.
 //! Vertex buffer 1 carries the two float4 values used to convert Maxwell
 //! coordinates, depth and orientation to the Metal viewport.
+//! Buffer 2 of each stage contains its own dense list of constant words.
+//! Decoded instructions retain the binding location, never a live value.
 //!
 //! A vertex stage must write its entire position. Color is optional, but
 //! writing any color component requires writing all four. A fragment stage
@@ -44,6 +46,13 @@ pub const MAX_INSTRUCTIONS: usize = 1024;
 
 /// Maximum length of a successfully translated MSL source in bytes.
 pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
+/// Leave stage uploads below the small constant data limit of Metal.
+pub const MAX_STAGE_WORDS: usize = 960;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Constant {
+    pub slot: u8,
+    pub word: u16,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -99,6 +108,7 @@ const RD: u64 = 0xff;
 const RA: u64 = 0xff << 8;
 const RB: u64 = 0xff << 20;
 const RC: u64 = 0xff << 39;
+const CBUF: u64 = 0x7ffff << 20;
 
 const IMM20: u64 = (0x7ffff << 20) | (1 << 56);
 const IMM32: u64 = 0xffff_ffff << 20;
@@ -128,6 +138,7 @@ enum Value {
     Color(char),
     Temp(usize),
     Sample(usize, char),
+    Constant(usize),
 }
 
 impl fmt::Display for Value {
@@ -137,6 +148,7 @@ impl fmt::Display for Value {
             Self::Position(lane) => write!(f, "in.position.{lane}"),
             Self::Color(lane) => write!(f, "in.color.{lane}"),
             Self::Temp(index) => write!(f, "t{index}"),
+            Self::Constant(index) => write!(f, "as_type<float>(uniforms[{index}])"),
             Self::Sample(index, lane) => write!(f, "s{index}.{lane}"),
         }
     }
@@ -149,6 +161,7 @@ struct Translator {
     reads_position: bool,
     reads_color: bool,
     texture_word: Option<u16>,
+    constants: Vec<Constant>,
     body: String,
 }
 
@@ -161,10 +174,32 @@ impl Translator {
             reads_position: false,
             reads_color: false,
             texture_word: None,
+            constants: Vec::new(),
             body: String::new(),
         }
     }
 
+    fn word(&mut self, slot: u32, word: u32) -> Result<Value, ErrorKind> {
+        if slot >= 18 || word >= 0x4000 {
+            return Err(UnsupportedEncoding);
+        }
+        let key = Constant {
+            slot: slot as u8,
+            word: word as u16,
+        };
+        if let Some(index) = self.constants.iter().position(|entry| *entry == key) {
+            return Ok(Value::Constant(index));
+        }
+        if self.constants.len() == MAX_STAGE_WORDS {
+            return Err(SourceLimit);
+        }
+        let n = self.constants.len();
+        self.constants.push(key);
+        Ok(Value::Constant(n))
+    }
+    fn operand(&mut self, raw: u64) -> Result<Value, ErrorKind> {
+        self.word(((raw >> 34) & 31) as u32, ((raw >> 20) & 0x3fff) as u32)
+    }
     fn read(&self, register: usize) -> Result<Value, ErrorKind> {
         if register == RZ {
             return Ok(Value::Bits(0));
@@ -281,6 +316,41 @@ impl Translator {
                 return self.attribute(raw, load);
             }
 
+            "MovC" if form(0x4c98_0000_0000_0000 | (0xf << 39), RD | CBUF) => {
+                let value = self.operand(raw)?;
+                return self.write(d, value);
+            }
+            "Ldc"
+                if form(
+                    0xef90_0000_0000_0000,
+                    RD | RA | (0x1f_ffff << 20) | (3 << 44) | (7 << 48),
+                ) =>
+            {
+                // InstEmitMemory.Ldc uses a signed byte displacement and
+                // selects either one or two consecutive 32-bit words.
+                let Value::Bits(mut base) = self.read(a)? else {
+                    return Err(UnsupportedEncoding);
+                };
+                let mut slot = ((raw >> 36) & 31) as u32;
+                if raw & (1 << 45) != 0 {
+                    slot += base >> 16;
+                    base &= 0xffff;
+                }
+                let addr = base.wrapping_add_signed(i32::from((raw >> 20) as i16));
+                let count = match (raw >> 48) & 7 {
+                    4 => 1,
+                    5 => 2,
+                    _ => return Err(UnsupportedEncoding),
+                };
+                if addr & 3 != 0 {
+                    return Err(UnsupportedEncoding);
+                }
+                for n in 0..count {
+                    let val = self.word(slot, (addr >> 2) + n)?;
+                    self.write(d + n as usize, val)?;
+                }
+                return Ok(());
+            }
             "MovR" if form(0x5c98_0000_0000_0000 | (0xf << 39), RD | RB) => {
                 // InstMovR.SrcA is encoded at bit 20.
                 let value = self.read(b)?;
@@ -299,6 +369,28 @@ impl Translator {
                 return self.write(d, imm32);
             }
 
+            "FaddC" if form(0x4c58_0000_0000_0000, RD | RA | CBUF) => {
+                format!("{} + {}", self.read(a)?, self.operand(raw)?)
+            }
+            "FmulC" if form(0x4c68_0000_0000_0000, RD | RA | CBUF) => {
+                format!("{} * {}", self.read(a)?, self.operand(raw)?)
+            }
+            "FfmaC" if form(0x4980_0000_0000_0000, RD | RA | RC | CBUF) => {
+                format!(
+                    "fma({}, {}, {})",
+                    self.read(a)?,
+                    self.operand(raw)?,
+                    self.read(c)?
+                )
+            }
+            "FfmaRc" if form(0x5180_0000_0000_0000, RD | RA | RC | CBUF) => {
+                format!(
+                    "fma({}, {}, {})",
+                    self.read(a)?,
+                    self.read(c)?,
+                    self.operand(raw)?
+                )
+            }
             "FaddR" if form(0x5c58_0000_0000_0000, RD | RA | RB) => {
                 format!("{} + {}", self.read(a)?, self.read(b)?)
             }
@@ -415,7 +507,7 @@ impl Translator {
         Ok(())
     }
 
-    fn finish(self, stage: Stage) -> Result<String, ErrorKind> {
+    fn finish(&self, stage: Stage) -> Result<String, ErrorKind> {
         let mut source = String::from(PROLOGUE);
 
         match stage {
@@ -453,7 +545,12 @@ impl Translator {
 
                 source.push_str("};\n\n");
                 let separator = if arguments.is_empty() { "" } else { ", " };
-                source.push_str(&format!("vertex VertexOut vertexMain({arguments}{separator}constant float4* vp [[buffer(1)]]) {{\n"));
+                let extra = if self.constants.is_empty() {
+                    ""
+                } else {
+                    ", constant uint* uniforms [[buffer(2)]]"
+                };
+                source.push_str(&format!("vertex VertexOut vertexMain({arguments}{separator}constant float4* vp [[buffer(1)]]{extra}) {{\n"));
                 source.push_str(&self.body);
                 source.push_str("    VertexOut out;\n");
                 source.push_str(&format!("    out.position = {position};\n"));
@@ -479,6 +576,12 @@ impl Translator {
                 };
 
                 let mut arguments = arguments.to_owned();
+                if !self.constants.is_empty() {
+                    if !arguments.is_empty() {
+                        arguments.push_str(", ");
+                    }
+                    arguments.push_str("constant uint* uniforms [[buffer(2)]]");
+                }
                 if self.texture_word.is_some() {
                     if !arguments.is_empty() {
                         arguments.push_str(", ");
@@ -535,6 +638,7 @@ struct Compiled {
     position: bool,
     color: bool,
     writes_color: bool,
+    constants: Vec<Constant>,
     texture_word: Option<u16>,
 }
 
@@ -584,6 +688,7 @@ fn compile(stage: Stage, ops: &[Decoded]) -> Result<Compiled, Error> {
                 position,
                 color,
                 writes_color,
+                constants: translator.constants,
                 texture_word,
             });
         }
@@ -604,6 +709,7 @@ pub struct Program {
     position: bool,
     color: bool,
     lengths: [usize; 2],
+    constants: [Vec<Constant>; 2],
     texture_word: Option<u16>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -672,8 +778,15 @@ impl Program {
             position: v.position,
             color: v.color,
             lengths: [vs, fs],
+            constants: [v.constants, f.constants],
             texture_word: f.texture_word,
         })
+    }
+    pub fn constants(&self, stage: Stage) -> &[Constant] {
+        &self.constants[match stage {
+            Stage::Vertex => 0,
+            Stage::Fragment => 1,
+        }]
     }
     pub fn source(&self) -> &str {
         &self.source
@@ -739,6 +852,87 @@ mod tests {
             }
         }
         b
+    }
+    #[test]
+    fn shader_uniforms_preserve_each_stage_and_the_order_of_fused_operands() {
+        let key = (2 << 34) | (11 << 20);
+        let mov = 0x4c98_0780_0007_0000 | key;
+        let v = [VERTEX[0], mov | 4, VERTEX[1], END];
+        let f = [
+            mov,
+            0x4c58_0000_0007_0001 | key,
+            0x4c68_0000_0007_0102 | key,
+            0x4980_0100_0007_0103 | key,
+            0x5180_0100_0007_0103 | key,
+            END,
+        ];
+        let p = Program::link(&graphics(1, &v), &graphics(5, &f)).unwrap();
+        for stage in [Stage::Vertex, Stage::Fragment] {
+            assert_eq!(p.constants(stage), [Constant { slot: 2, word: 11 }]);
+        }
+        let u = "as_type<float>(uniforms[0])";
+        assert_eq!(
+            p.source()
+                .matches("constant uint* uniforms [[buffer(2)]]")
+                .count(),
+            2
+        );
+        assert!(p.source().contains(&format!("t1 = {u} + {u};")));
+        assert!(p.source().contains(&format!("t2 = t1 * {u};")));
+        assert!(p.source().contains(&format!("t3 = fma(t1, {u}, t2);")));
+        assert!(p.source().contains(&format!("t4 = fma(t1, t2, {u});")));
+    }
+    #[test]
+    fn ldc_uses_byte_displacements_and_rejects_invalid_locations() {
+        let pair = 0xef95_0000_0087_ff00;
+        let f = [pair, pair | 2, END];
+        let p = Program::link(&graphics(1, &VERTEX), &graphics(5, &f)).unwrap();
+        assert_eq!(
+            p.constants(Stage::Fragment),
+            [Constant { slot: 0, word: 2 }, Constant { slot: 0, word: 3 }]
+        );
+        assert!(p.constants(Stage::Vertex).is_empty());
+        let single = 0xef94_0000_0007_ff00;
+        for bad in [
+            single | (18 << 36),
+            single | (3 << 20),
+            single | (0x8000 << 20),
+            single | (1 << 43),
+            0x4c98_0780_0007_0000 | (18 << 34),
+        ] {
+            assert_eq!(
+                failure(Stage::Fragment, &[bad, END]).kind,
+                UnsupportedEncoding
+            );
+        }
+        assert_eq!(
+            failure(Stage::Fragment, &[pair | 254, END]).kind,
+            InvalidRegisterRange
+        );
+    }
+
+    #[test]
+    fn a_constant_move_reads_slot_zero_and_requires_the_complete_quad() {
+        let mut f = CONSTANT;
+        f[0] = 0x4c98_0780_0007_0000;
+        let p = Program::link(&graphics(1, &VERTEX), &graphics(5, &f)).unwrap();
+        assert_eq!(
+            p.constants(Stage::Fragment),
+            [Constant { slot: 0, word: 0 }]
+        );
+        assert!(p.source().contains("float4(as_type<float>(uniforms[0]),"));
+        f[0] ^= 1 << 39;
+        assert_eq!(failure(Stage::Fragment, &f).kind, UnsupportedEncoding);
+    }
+    #[test]
+    fn a_stage_cannot_request_more_than_the_inline_uniform_limit() {
+        let mut t = Translator::new();
+        for n in 0..MAX_STAGE_WORDS {
+            assert_eq!(t.word(0, n as u32), Ok(Value::Constant(n)));
+        }
+        assert_eq!(t.word(0, 0), Ok(Value::Constant(0)));
+        assert_eq!(t.word(1, 0), Err(SourceLimit));
+        assert!(std::mem::size_of_val(t.constants.as_slice()) <= 4096);
     }
     #[test]
     fn two_dimensional_samples_link_and_capture_inputs_before_destinations() {
@@ -1170,7 +1364,7 @@ mod tests {
             0x5c68_0000_0047_0001 | (1 << 41), // scale
             0x5980_0080_0057_0402 | (1 << 50), // saturation
             0x5980_0080_0057_0402 | (1 << 53), // FMZ mode
-            0x4c98_0780_0007_0000,             // MOV constant buffer
+            0x4c98_0780_0007_0000 ^ (1 << 39), // partial MOV constant buffer quad mask
             0xeed0_0000_0007_0000,             // LDG
             0xe240_0000_0007_0000,             // BRA
             0xe330_0000_0007_000f,             // KIL

@@ -7,8 +7,8 @@ use super::{
 use ryubing_color::ColorTarget;
 pub use ryubing_color::{blend, viewport};
 use ryubing_dma::{Access, GuestMemory};
-pub use ryubing_shader_msl::MAX_PROGRAM_BYTES;
 use ryubing_shader_msl::Program;
+pub use ryubing_shader_msl::{MAX_PROGRAM_BYTES, MAX_STAGE_WORDS, Stage};
 use std::collections::VecDeque;
 
 const MAX_TARGET: usize = 32 * 1024 * 1024;
@@ -26,8 +26,16 @@ pub struct Pass<'a> {
     program: &'a Program,
     vertices: Vec<Vertex>,
     image: Option<Image>,
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
 }
 impl Pass<'_> {
+    pub fn words(&self, stage: Stage) -> &[u32] {
+        match stage {
+            Stage::Vertex => &self.vertex_words,
+            Stage::Fragment => &self.fragment_words,
+        }
+    }
     pub fn image(&self) -> Option<&Image> {
         self.image.as_ref()
     }
@@ -180,7 +188,22 @@ impl Cache {
                     .map_err(|_| "The shader texture or its sampling settings are unavailable.")
             })
             .transpose()?;
+        // Stage indices are independent. A single word may be used many
+        // times in a shader, but only needs one checked read per draw.
+        let mut words = |stage| -> Result<Vec<u32>> {
+            program
+                .constants(stage)
+                .iter()
+                .map(|key| {
+                    bindings
+                        .constant(stage, u32::from(key.slot), u32::from(key.word), memory)
+                        .map_err(|_| "The shader requested unavailable constant data.")
+                })
+                .collect()
+        };
         let pass = Pass {
+            vertex_words: words(Stage::Vertex)?,
+            fragment_words: words(Stage::Fragment)?,
             image,
             target,
             program,

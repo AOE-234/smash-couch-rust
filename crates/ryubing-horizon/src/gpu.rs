@@ -750,7 +750,24 @@ mod tests {
             assert_eq!(rules.alpha.src, Factor::One);
             assert_eq!(rules.alpha.dst, Factor::Zero);
             assert_eq!(blend.constant(), [0.0, 0.75, 0.0, 0.25]);
-            assert_eq!(pass.program().lengths(), [136, 136]);
+            use ryubing_draw::render::Stage;
+            if self.sampled {
+                assert_eq!(pass.program().lengths(), [144, 136]);
+                // Each stage uses word 1 of slot 2 with different bindings.
+                let latest = self.calls.get() == 3;
+                assert_eq!(
+                    pass.words(Stage::Vertex),
+                    &[if latest { 0.25f32 } else { 0.5f32 }.to_bits()]
+                );
+                assert_eq!(
+                    pass.words(Stage::Fragment),
+                    &[if latest { 0.75f32 } else { 1.0f32 }.to_bits()]
+                );
+            } else {
+                assert_eq!(pass.program().lengths(), [136, 136]);
+                assert!(pass.words(Stage::Vertex).is_empty());
+                assert!(pass.words(Stage::Fragment).is_empty());
+            }
             assert!(
                 pass.program()
                     .source()
@@ -764,7 +781,7 @@ mod tests {
             Ok(())
         }
     }
-    fn shader(stage: u32, words: [u64; 5]) -> Vec<u8> {
+    fn shader<const N: usize>(stage: u32, words: [u64; N]) -> Vec<u8> {
         let mut b = vec![0; 80];
         b[0..4].copy_from_slice(&(stage << 10).to_le_bytes());
         if stage == 5 {
@@ -800,16 +817,30 @@ mod tests {
         let (mut memory, driver, base) = mapped_fixture(5 * PAGE);
         let target = base + 4 * PAGE;
         let vb = base + 3 * PAGE;
-        let vertex = shader(
-            1,
-            [
-                0xefd9_ff80_0807_ff04,
-                0xeff1_ff80_0707_ff04,
-                0xefd9_ff80_0907_ff04,
-                0xeff1_ff80_0807_ff04,
-                0xe300_0000_0007_000f,
-            ],
-        );
+        let vertex = if tiled.is_some() {
+            shader(
+                1,
+                [
+                    0xefd9_ff80_0807_ff04,
+                    0x4c58_0008_0017_0404, // FADD R4,R4,c[2][4]
+                    0xeff1_ff80_0707_ff04,
+                    0xefd9_ff80_0907_ff04,
+                    0xeff1_ff80_0807_ff04,
+                    0xe300_0000_0007_000f,
+                ],
+            )
+        } else {
+            shader(
+                1,
+                [
+                    0xefd9_ff80_0807_ff04,
+                    0xeff1_ff80_0707_ff04,
+                    0xefd9_ff80_0907_ff04,
+                    0xeff1_ff80_0807_ff04,
+                    0xe300_0000_0007_000f,
+                ],
+            )
+        };
         let fragment = shader(
             5,
             if tiled.is_some() {
@@ -817,7 +848,7 @@ mod tests {
                     0xe003_ff88_0ff7_ff00,
                     0xe003_ff88_4ff7_ff01,
                     0xc038_0037_aff7_0000,
-                    0x50b0_0000_0007_0f00,
+                    0x4c68_0008_0017_0000, // FMUL R0,R0,c[2][4]
                     0xe300_0000_0007_000f,
                 ]
             } else {
@@ -873,7 +904,18 @@ mod tests {
                     &(16..32).collect::<Vec<_>>(),
                 )
                 .unwrap();
+            let vertex_buffer = vb + 0x1a0;
+            memory
+                .write(4 * PAGE + 0x1a4, &0.5f32.to_le_bytes())
+                .unwrap();
+            memory
+                .write(4 * PAGE + 0x184, &1.0f32.to_le_bytes())
+                .unwrap();
             bindings.extend([
+                (0x2380, 16),
+                (0x2384, (vertex_buffer >> 32) as u32),
+                (0x2388, vertex_buffer as u32),
+                (0x2410, 0x21),
                 (0x2380, 16),
                 (0x2384, (cbuf >> 32) as u32),
                 (0x2388, cbuf as u32),
@@ -994,6 +1036,12 @@ mod tests {
             // Keep the descriptor, shader and guest address intact.
             // The next call must still see the new first texel.
             memory.write(4 * PAGE + 0x500, &[77]).unwrap();
+            memory
+                .write(4 * PAGE + 0x1a4, &0.25f32.to_le_bytes())
+                .unwrap();
+            memory
+                .write(4 * PAGE + 0x184, &0.75f32.to_le_bytes())
+                .unwrap();
         }
         run(&mut channel, &mut memory).unwrap();
         assert_eq!(count.get(), 3);

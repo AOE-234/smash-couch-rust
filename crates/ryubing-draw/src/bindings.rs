@@ -33,17 +33,11 @@ const SLOTS: usize = 18;
 const MAX_BYTES: u32 = 65536;
 const LIMIT: u64 = 1 << 40;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Vertex,
-    Fragment,
-}
-impl Stage {
-    fn index(self) -> usize {
-        match self {
-            Self::Vertex => 0,
-            Self::Fragment => 4,
-        }
+pub use ryubing_shader_msl::Stage;
+fn stage_index(stage: Stage) -> usize {
+    match stage {
+        Stage::Vertex => 0,
+        Stage::Fragment => 4,
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -269,7 +263,7 @@ impl Bindings {
         word: u32,
         memory: &mut dyn GuestMemory,
     ) -> Result<u32> {
-        let b = self.slots[stage.index()]
+        let b = self.slots[stage_index(stage)]
             .get(slot as usize)
             .copied()
             .flatten()
