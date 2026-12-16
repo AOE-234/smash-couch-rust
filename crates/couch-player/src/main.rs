@@ -52,6 +52,9 @@ impl Player {
         let mut process = Process::load_at(image, epoch.as_secs().try_into()?)?;
         #[cfg(target_os = "macos")]
         process.install_graphics(ryubing_metal::guest_graphics)?;
+        if let Some(session) = &bridge {
+            process.install_save_store(session.save_store()?)?;
+        }
         let hid = Hid::new();
         process.set_input(hid.bytes())?;
         Ok(Self {

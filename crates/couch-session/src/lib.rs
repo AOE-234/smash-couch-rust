@@ -9,6 +9,7 @@ mod input;
 mod lease;
 mod player;
 mod run;
+mod saves;
 mod telemetry;
 
 pub use input::{InputChannel, PlayerInput, capture_ticks};

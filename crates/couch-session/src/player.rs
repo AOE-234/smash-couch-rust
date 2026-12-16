@@ -100,6 +100,13 @@ pub struct PlayerBridge {
 }
 
 impl PlayerBridge {
+    /// The private save backend keeps its own reference to this exact
+    /// authenticated directory. Standalone programs do not get one.
+    pub fn save_store(&self) -> io::Result<Box<dyn ryubing_fs::snapshot::Store>> {
+        Ok(Box::new(crate::saves::PrivateSaves(
+            self.profile.duplicate()?,
+        )))
+    }
     /// Open only the system folder in the authenticated profile, even if an
     /// ancestor directory has been renamed since the player connected.
     pub fn game_keys(&self) -> std::io::Result<std::fs::File> {

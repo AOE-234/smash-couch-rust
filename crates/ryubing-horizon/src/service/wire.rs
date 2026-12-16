@@ -82,6 +82,7 @@ fn validate_handles(service: Option<Service>, cmd: u32, d: &Descriptors) -> Resu
         | (Some(LocalUser(user::Service::Settings)), 5 | 11) => {
             inputs == 0 && d.receive_list.entries().is_empty() && d.receive.len() == 1
         }
+        (Some(Save(endpoint)), _) => endpoint.layout(cmd, d),
         (Some(ProgramData), 0) => {
             inputs == 0 && d.receive.len() == 1 && d.receive_list.entries().is_empty()
         }
@@ -120,6 +121,8 @@ impl Services {
             (Some(Hid), 0 | 101..=104) => 8,
             (Some(HidResource), 0) => 0,
             (Some(FileSystem), 1) => 8,
+            (Some(FileSystem), 51) => 72,
+            (Some(Save(endpoint)), _) => endpoint.size(cmd)?,
             (Some(FileSystem), 200 | 1005) => 0,
             (Some(FileSystem), 205) => 1,
             (Some(ProgramData), 0) => 16,
@@ -142,7 +145,8 @@ impl Services {
         use Service::*;
         match (service, cmd) {
             (None, 1 | 2 | 4) => Some(true),
-            (Some(FileSystem), 200 | 205) => Some(false),
+            (Some(Save(endpoint)), _) if endpoint.returns_object(cmd) => Some(false),
+            (Some(FileSystem), 51 | 200 | 205) => Some(false),
             (Some(Clock(time::Service::Root)), 20) => Some(true),
             (Some(Clock(time::Service::Root)), 0..=5)
             | (Some(LocalUser(user::Service::Account)), 5)

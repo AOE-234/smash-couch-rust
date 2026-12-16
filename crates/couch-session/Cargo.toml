@@ -8,6 +8,7 @@ publish = false
 description = "Private player sessions, input transport and save recovery for Smash Couch"
 
 [dependencies]
+ryubing-fs = { path = "../ryubing-fs" }
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 getrandom = "0.4"
 libc = "0.2"

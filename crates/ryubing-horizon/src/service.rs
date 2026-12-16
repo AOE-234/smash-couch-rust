@@ -1,6 +1,7 @@
 //! Process-local HLE transport. Guest names are matched exactly, never used
 //! as host file names, network destinations, or operating system handles.
 mod application;
+mod saves;
 mod sound;
 mod storage;
 mod video;
@@ -28,6 +29,7 @@ pub(super) enum Service {
     Manager,
     FileSystem,
     ProgramData,
+    Save(saves::Endpoint),
     LocalUser(user::Service),
     Clock(time::Service),
     Hid,
@@ -91,6 +93,7 @@ pub(super) struct Services {
     pub time_pages: Vec<u64>,
     pub account: user::State,
     pub storage: storage::Storage,
+    saves: saves::Saves,
     pub mappings: Vec<u64>,
     pub style: u32,
     pub ids: Vec<u32>,
@@ -199,6 +202,7 @@ impl Services {
             time_pages: vec![],
             account: user::State::default(),
             storage: Default::default(),
+            saves: Default::default(),
             mappings: vec![],
             style: ryubing_hid::DEFAULT_STYLE_MASK,
             ids: (0..8).collect(),
@@ -244,6 +248,7 @@ impl Services {
                     !matches!(e,am::Event::Local(owner,_) if *owner==s) && weak.strong_count() != 0
                 });
             }
+            Service::Save(endpoint) => self.close_save(objects, endpoint),
             Service::Audio(id) => {
                 if let Some(a) = &mut self.sound {
                     let _ = a.close(id);
@@ -299,6 +304,8 @@ impl Services {
                 _ => return Err(Error::Service("service manager", cmd)),
             },
             Service::Video => self.video(call, objects)?,
+            Service::FileSystem if call.cmd == 51 => self.mount_save(call)?,
+            Service::Save(endpoint) => self.save(endpoint, call)?,
             Service::FileSystem | Service::ProgramData => self.program_data(service, call)?,
             Service::LocalUser(s) => {
                 if call

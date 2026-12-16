@@ -47,6 +47,9 @@ fn own_file(file: &File, replaced: bool) -> io::Result<()> {
 }
 
 impl Dir {
+    pub fn duplicate(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
     /// Walk each component separately. Checking only the last one would
     /// still allow writes through a linked parent.
     pub fn open(path: &Path) -> io::Result<Self> {

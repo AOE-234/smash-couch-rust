@@ -10,7 +10,7 @@ const MAX_READ: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Storage {
     pub image: Option<ryubing_loader::ProgramData>,
-    initialized: bool,
+    pub(super) initialized: bool,
 }
 
 fn error(code: u32) -> Answer {

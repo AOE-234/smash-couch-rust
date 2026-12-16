@@ -139,6 +139,7 @@ dependencies = [
  "getrandom",
  "libc",
  "rustix",
+ "ryubing-fs",
  "serde",
  "serde_json",
  "sha2",
@@ -732,6 +733,13 @@ name = "ryubing-fifo"
 version = "0.1.0"
 
 [[package]]
+name = "ryubing-fs"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "ryubing-hid"
 version = "0.1.0"
 
@@ -751,6 +759,7 @@ dependencies = [
  "ryubing-dma",
  "ryubing-draw",
  "ryubing-fifo",
+ "ryubing-fs",
  "ryubing-hid",
  "ryubing-ipc",
  "ryubing-loader",

@@ -1,0 +1,10 @@
+[package]
+name = "ryubing-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bounded in-memory guest files and directory operations."
+
+[dependencies]
+sha2 = "0.10"
